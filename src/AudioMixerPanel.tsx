@@ -238,11 +238,14 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   }, [engineReady, onMediaAudioRouteReady, refreshMeters]);
 
   useEffect(() => {
-    if (!engineReady) return;
+    // The mixer component stays mounted while its modal is hidden. Stop the
+    // high-frequency meter loop when closed so it cannot consume CPU in the
+    // background while cameras, media or recording are active.
+    if (!engineReady || !open) return;
     const timer = window.setInterval(refreshMeters, 120);
     refreshMeters();
     return () => window.clearInterval(timer);
-  }, [engineReady, refreshMeters]);
+  }, [engineReady, open, refreshMeters]);
 
   useEffect(() => {
     return () => {
