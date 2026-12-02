@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { DskStreaming } from '@dsk-mv/native-streaming';
+
 export type DiagnosticLevel = 'debug' | 'info' | 'warning' | 'error' | 'fatal';
 
 export type DiagnosticEntry = {
@@ -166,6 +169,45 @@ export function installDiagnosticListeners(): () => void {
     previousSessionEntries: entries.length
   });
 
+  const runtimeTimer = Capacitor.isNativePlatform() ? window.setInterval(() => {
+    const mediaElements = Array.from(document.querySelectorAll('video, audio')).map((element, index) => {
+      const media = element as HTMLMediaElement;
+      const stream = media.srcObject instanceof MediaStream ? media.srcObject : null;
+      return {
+        index,
+        tag: media.tagName.toLowerCase(),
+        id: media.id || null,
+        paused: media.paused,
+        muted: media.muted,
+        readyState: media.readyState,
+        networkState: media.networkState,
+        width: media instanceof HTMLVideoElement ? media.videoWidth : undefined,
+        height: media instanceof HTMLVideoElement ? media.videoHeight : undefined,
+        tracks: stream ? stream.getTracks().map((track) => ({
+          kind: track.kind,
+          enabled: track.enabled,
+          muted: track.muted,
+          readyState: track.readyState,
+          settings: track.getSettings()
+        })) : []
+      };
+    });
+    void DskStreaming.getRuntimeDiagnostics().then((native) => {
+      recordDiagnostic('info', 'runtime-snapshot', 'Instantané périodique des ressources', {
+        visibilityState: document.visibilityState,
+        mediaElementCount: mediaElements.length,
+        mediaElements,
+        native
+      });
+    }).catch((error) => {
+      if (!nativeProbeFailed) {
+        nativeProbeFailed = true;
+        recordDiagnostic('warning', 'runtime-snapshot', 'Mesure mémoire Android indisponible', safeDetails(error));
+      }
+    });
+  }, 30_000) : null;
+  let nativeProbeFailed = false;
+
   const memoryTimer = window.setInterval(() => {
     const memory = getMemorySnapshot();
     if (memory.available === false) return;
@@ -186,6 +228,7 @@ export function installDiagnosticListeners(): () => void {
     window.removeEventListener('online', onOnline);
     window.removeEventListener('offline', onOffline);
     window.clearInterval(memoryTimer);
+    if (runtimeTimer !== null) window.clearInterval(runtimeTimer);
     installed = false;
     cleanupListeners = null;
   };
