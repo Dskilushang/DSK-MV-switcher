@@ -57,7 +57,26 @@ export interface VideoRecordingFinishResult {
   bytes: number;
 }
 
+export interface NativeRuntimeDiagnostics {
+  pid: number;
+  sdkInt: number;
+  processPssKb: number;
+  dalvikPssKb: number;
+  nativePssKb: number;
+  otherPssKb: number;
+  privateDirtyKb: number;
+  javaHeapUsedBytes: number;
+  javaHeapTotalBytes: number;
+  javaHeapMaxBytes: number;
+  systemTotalMemoryBytes: number;
+  systemAvailableMemoryBytes: number;
+  systemLowMemory: boolean;
+  systemThresholdBytes: number;
+}
+
 export interface DskStreamingPlugin extends Plugin {
+  /** Snapshot of Android process PSS, Java heap and system memory. */
+  getRuntimeDiagnostics(): Promise<NativeRuntimeDiagnostics>;
   /** Create a pending WebM entry in Movies/DSK-MV on Android 10+. */
   beginVideoRecording(options: VideoRecordingStartOptions): Promise<VideoRecordingStartResult>;
   /** Append one small MediaRecorder chunk to the pending native file. */
