@@ -169,7 +169,8 @@ export function installDiagnosticListeners(): () => void {
     previousSessionEntries: entries.length
   });
 
-  const runtimeTimer = Capacitor.isNativePlatform() ? window.setInterval(() => {
+  let nativeProbeFailed = false;
+  const captureRuntimeSnapshot = () => {
     const mediaElements = Array.from(document.querySelectorAll('video, audio')).map((element, index) => {
       const media = element as HTMLMediaElement;
       const stream = media.srcObject instanceof MediaStream ? media.srcObject : null;
@@ -193,10 +194,11 @@ export function installDiagnosticListeners(): () => void {
       };
     });
     void DskStreaming.getRuntimeDiagnostics().then((native) => {
-      recordDiagnostic('info', 'runtime-snapshot', 'Instantané périodique des ressources', {
+      recordDiagnostic('info', 'runtime-snapshot', 'Instantané des ressources WebView et Android', {
         visibilityState: document.visibilityState,
         mediaElementCount: mediaElements.length,
         mediaElements,
+        javascriptMemory: getMemorySnapshot(),
         native
       });
     }).catch((error) => {
@@ -205,8 +207,11 @@ export function installDiagnosticListeners(): () => void {
         recordDiagnostic('warning', 'runtime-snapshot', 'Mesure mémoire Android indisponible', safeDetails(error));
       }
     });
-  }, 30_000) : null;
-  let nativeProbeFailed = false;
+  };
+  const runtimeTimer = Capacitor.isNativePlatform()
+    ? window.setInterval(captureRuntimeSnapshot, 15_000)
+    : null;
+  if (Capacitor.isNativePlatform()) captureRuntimeSnapshot();
 
   const memoryTimer = window.setInterval(() => {
     const memory = getMemorySnapshot();
