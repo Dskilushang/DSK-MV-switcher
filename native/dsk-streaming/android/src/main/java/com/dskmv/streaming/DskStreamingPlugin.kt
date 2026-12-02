@@ -12,6 +12,9 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import android.os.Process
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Debug
 import android.net.Uri
 import android.util.Base64
 import kotlin.system.exitProcess
@@ -39,6 +42,39 @@ class DskStreamingPlugin : Plugin() {
                 Process.killProcess(Process.myPid())
                 exitProcess(10)
             }
+        }
+    }
+
+    @PluginMethod
+    fun getRuntimeDiagnostics(call: PluginCall) {
+        try {
+            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val systemMemory = ActivityManager.MemoryInfo()
+            activityManager.getMemoryInfo(systemMemory)
+
+            val processMemory = Debug.MemoryInfo()
+            Debug.getMemoryInfo(processMemory)
+
+            val runtime = Runtime.getRuntime()
+            val response = JSObject()
+                .put("pid", Process.myPid())
+                .put("sdkInt", Build.VERSION.SDK_INT)
+                .put("processPssKb", processMemory.totalPss)
+                .put("dalvikPssKb", processMemory.dalvikPss)
+                .put("nativePssKb", processMemory.nativePss)
+                .put("otherPssKb", processMemory.otherPss)
+                .put("privateDirtyKb", processMemory.totalPrivateDirty)
+                .put("javaHeapUsedBytes", runtime.totalMemory() - runtime.freeMemory())
+                .put("javaHeapTotalBytes", runtime.totalMemory())
+                .put("javaHeapMaxBytes", runtime.maxMemory())
+                .put("systemTotalMemoryBytes", systemMemory.totalMem)
+                .put("systemAvailableMemoryBytes", systemMemory.availMem)
+                .put("systemLowMemory", systemMemory.lowMemory)
+                .put("systemThresholdBytes", systemMemory.threshold)
+            call.resolve(response)
+        } catch (error: Exception) {
+            DskNativeDiagnostics.append(context, "ERROR", "Lecture de la mémoire Android impossible", error)
+            call.reject("Impossible de mesurer la mémoire du processus Android.", error)
         }
     }
 
