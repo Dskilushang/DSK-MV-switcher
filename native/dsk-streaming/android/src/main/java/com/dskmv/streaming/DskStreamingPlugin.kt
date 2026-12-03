@@ -13,6 +13,7 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import android.os.Process
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Debug
 import android.net.Uri
@@ -71,6 +72,47 @@ class DskStreamingPlugin : Plugin() {
                 .put("systemAvailableMemoryBytes", systemMemory.availMem)
                 .put("systemLowMemory", systemMemory.lowMemory)
                 .put("systemThresholdBytes", systemMemory.threshold)
+            val historicalExits = org.json.JSONArray()
+            val exitInfoAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            if (exitInfoAvailable) {
+                try {
+                    val exits = activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 8)
+                    exits.forEach { exit ->
+                        val reasonLabel = when (exit.reason) {
+                            ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+                            ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+                            ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+                            ApplicationExitInfo.REASON_CRASH -> "JAVA_CRASH"
+                            ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE_CRASH"
+                            ApplicationExitInfo.REASON_ANR -> "ANR"
+                            ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+                            ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+                            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+                            ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                            ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+                            ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+                            else -> "OTHER"
+                        }
+                        historicalExits.put(
+                            org.json.JSONObject()
+                                .put("timestamp", exit.timestamp)
+                                .put("pid", exit.pid)
+                                .put("processName", exit.processName)
+                                .put("reasonCode", exit.reason)
+                                .put("reason", reasonLabel)
+                                .put("status", exit.status)
+                                .put("importance", exit.importance)
+                                .put("pssKb", exit.pss)
+                                .put("rssKb", exit.rss)
+                                .put("description", exit.description ?: "")
+                        )
+                    }
+                } catch (exitError: Exception) {
+                    DskNativeDiagnostics.append(context, "WARNING", "Lecture d’ApplicationExitInfo impossible", exitError)
+                }
+            }
+            response.put("historicalProcessExitInfoAvailable", exitInfoAvailable)
+            response.put("historicalProcessExits", historicalExits)
             call.resolve(response)
         } catch (error: Exception) {
             DskNativeDiagnostics.append(context, "ERROR", "Lecture de la mémoire Android impossible", error)

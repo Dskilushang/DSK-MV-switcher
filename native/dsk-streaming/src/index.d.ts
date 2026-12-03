@@ -72,6 +72,21 @@ export interface NativeRuntimeDiagnostics {
   systemAvailableMemoryBytes: number;
   systemLowMemory: boolean;
   systemThresholdBytes: number;
+  /** Whether Android exposes historical process-exit reasons (API 30+). */
+  historicalProcessExitInfoAvailable: boolean;
+  /** Recent Android process exits, including native crashes, ANRs and low-memory kills. */
+  historicalProcessExits: Array<{
+    timestamp: number;
+    pid: number;
+    processName: string;
+    reasonCode: number;
+    reason: string;
+    status: number;
+    importance: number;
+    pssKb: number;
+    rssKb: number;
+    description: string;
+  }>;
 }
 
 export interface DskStreamingPlugin extends Plugin {
