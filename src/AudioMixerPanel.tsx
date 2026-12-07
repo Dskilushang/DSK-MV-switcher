@@ -149,6 +149,8 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   const silentMeter: AudioMeterReading = { rmsDb: Number.NEGATIVE_INFINITY, peakDb: Number.NEGATIVE_INFINITY };
   const [masterStereoMeters, setMasterStereoMeters] = useState<{ left: AudioMeterReading; right: AudioMeterReading }>({ left: silentMeter, right: silentMeter });
   const [masterGain, setMasterGain] = useState(1);
+  const masterGainRef = useRef(1);
+  const lastMixerScrollDiagnosticAtRef = useRef(0);
   const [monitorEnabled, setMonitorEnabled] = useState(false);
   const [monitorLevel, setMonitorLevel] = useState(0.18);
   const [busyChannel, setBusyChannel] = useState<number | null>(null);
@@ -186,7 +188,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
           contextState: engine.state,
           sampleRate: engine.sampleRate,
           connectedCount,
-          masterGain,
+          masterGain: masterGainRef.current,
           master: {
             left: { rmsDb: toDb(masterMeters.left.rmsDb), peakDb: toDb(masterMeters.left.peakDb) },
             right: { rmsDb: toDb(masterMeters.right.rmsDb), peakDb: toDb(masterMeters.right.peakDb) }
@@ -207,7 +209,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
       recordDiagnostic('error', 'audio-meter', 'Échec de lecture des niveaux audio', cause);
       setError(cause instanceof Error ? cause.message : 'Lecture des niveaux audio impossible.');
     }
-  }, [masterGain, onConnectedInputsChange]);
+  }, [onConnectedInputsChange]);
 
   useEffect(() => {
     if (!engineReady || !engineRef.current) {
@@ -236,6 +238,13 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     onMediaAudioRouteReady?.(route);
     return () => onMediaAudioRouteReady?.(null);
   }, [engineReady, onMediaAudioRouteReady, refreshMeters]);
+
+  useEffect(() => {
+    recordDiagnostic('info', 'audio-mixer', open ? 'Mixeur audio ouvert' : 'Mixeur audio fermé', {
+      engineReady,
+      connectedChannels: engineRef.current?.getConnectedChannelCount() ?? 0
+    });
+  }, [open, engineReady]);
 
   useEffect(() => {
     // The mixer component stays mounted while its modal is hidden. Stop the
@@ -467,8 +476,10 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
 
   const updateMasterGain = (value: number) => {
     engineRef.current?.setMasterGain(value);
+    masterGainRef.current = value;
     setMasterGain(value);
-    refreshMeters();
+    // The open mixer already refreshes its meters every 120 ms. Avoid a second
+    // full snapshot and React update for every native range-input event.
   };
 
   const toggleLocalMonitor = async () => {
@@ -587,7 +598,36 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
           )}
         </div></details>
 
-        <div className="min-h-0 flex-1 overflow-auto overscroll-contain touch-pan-x touch-pan-y p-1.5">
+        <div
+          className="min-h-0 flex-1 overflow-auto overscroll-contain touch-pan-x touch-pan-y p-1.5"
+          onTouchStart={(event) => recordDiagnostic('debug', 'audio-mixer-gesture', 'Début du geste tactile dans les tranches audio', {
+            touches: event.touches.length,
+            target: (event.target as HTMLElement)?.tagName?.toLowerCase(),
+            scrollLeft: event.currentTarget.scrollLeft,
+            scrollTop: event.currentTarget.scrollTop
+          })}
+          onTouchEnd={(event) => recordDiagnostic('debug', 'audio-mixer-gesture', 'Fin du geste tactile dans les tranches audio', {
+            remainingTouches: event.touches.length,
+            scrollLeft: event.currentTarget.scrollLeft,
+            scrollTop: event.currentTarget.scrollTop
+          })}
+          onTouchCancel={(event) => recordDiagnostic('warning', 'audio-mixer-gesture', 'Geste tactile annulé dans les tranches audio', {
+            remainingTouches: event.touches.length,
+            scrollLeft: event.currentTarget.scrollLeft,
+            scrollTop: event.currentTarget.scrollTop
+          })}
+          onScroll={(event) => {
+            const now = Date.now();
+            if (now - lastMixerScrollDiagnosticAtRef.current < 750) return;
+            lastMixerScrollDiagnosticAtRef.current = now;
+            recordDiagnostic('debug', 'audio-mixer-scroll', 'Défilement des tranches audio', {
+              scrollLeft: event.currentTarget.scrollLeft,
+              scrollTop: event.currentTarget.scrollTop,
+              clientWidth: event.currentTarget.clientWidth,
+              scrollWidth: event.currentTarget.scrollWidth
+            });
+          }}
+        >
           <div className="flex min-h-[190px] min-w-max items-stretch gap-1 pb-1">
           {Array.from({ length: CHANNEL_COUNT }, (_, index) => index + 1).map((channelId) => {
             const channel = channels.find((item) => item.id === channelId);
@@ -692,6 +732,18 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
                     step="0.01"
                     value={masterGain}
                     disabled={!engineReady}
+                    onPointerDown={(event) => recordDiagnostic('info', 'audio-master-gesture', 'Début du réglage tactile Master PGM', {
+                      pointerType: event.pointerType,
+                      value: Number(event.currentTarget.value)
+                    })}
+                    onPointerUp={(event) => recordDiagnostic('info', 'audio-master-gesture', 'Fin du réglage tactile Master PGM', {
+                      pointerType: event.pointerType,
+                      value: masterGainRef.current
+                    })}
+                    onPointerCancel={(event) => recordDiagnostic('warning', 'audio-master-gesture', 'Réglage tactile Master PGM annulé', {
+                      pointerType: event.pointerType,
+                      value: masterGainRef.current
+                    })}
                     onChange={(event) => updateMasterGain(Number(event.target.value))}
                     className="h-36 w-8 accent-amber-400"
                     style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
