@@ -34,8 +34,9 @@ async function touchPoint(locator) {
   });
 }
 
-async function swipe(cdp, x, y, dx, dy) {
+async function swipe(cdp, x, y, dx, dy, stepMs = 0) {
   for (let i = 0; i <= 12; i++) {
+    if (i && stepMs) await delay(stepMs);
     await cdp.send('Input.dispatchTouchEvent', {
       type: i ? 'touchMove' : 'touchStart', touchPoints: [{ x: x + dx * i / 12, y: y + dy * i / 12 }]
     });
@@ -58,7 +59,7 @@ export async function configure(page, scenario, clip) {
     await press(page, 'ENVOYER MEDIA VERS PVW');
     await page.waitForFunction(() => document.querySelector('#media-player').currentTime > 0);
   }
-  if (!scenario.audio) return;
+  if (!scenario.audio) return {};
   await press(page, 'AUDIO');
   await press(page, 'ACTIVER LE MOTEUR');
   await page.getByText(/Moteur actif/).waitFor();
@@ -82,20 +83,23 @@ export async function configure(page, scenario, clip) {
   await press(page, 'AUDIO');
   assert.equal(await page.getByRole('article').count(), 8);
   assert.equal(await page.locator('[aria-label^="Niveau PGM"]').count(), 2);
-  if (!scenario.master) return;
+  if (!scenario.master) return {};
   const cdp = await page.context().newCDPSession(page);
   const strip = page.getByRole('article').nth(3).locator('strong');
-  await strip.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'nearest' }));
+  // AUDIO stays mounted when hidden. Establish a known scroll origin after
+  // reopening it and let the compositor see a drag over several frames.
+  await strip.evaluate(el => el.closest('.overflow-auto').scrollTo(0, 0));
+  await delay(400);
   const from = await touchPoint(strip);
   const scroll = () => strip.evaluate(el => el.closest('.overflow-auto').scrollLeft);
-  const initial = await scroll();
-  await swipe(cdp, from.x, from.y, 30 - from.x, 0);
-  await delay(600);
-  assert.ok(await scroll() > initial, 'touch did not scroll the strips');
+  const before = await scroll();
+  await swipe(cdp, from.x, from.y, 30 - from.x, 0, 20);
+  await delay(800);
+  const stripScroll = { before, after: await scroll() };
   const fader = slider(page);
   await fader.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' }));
   const { x, y, width, height, axis } = await touchPoint(fader);
-  return async up => {
+  const adjust = async up => {
     await swipe(cdp, x, y, 0, height * (up ? -0.23 : 0.23));
     const vertical = Number(await fader.inputValue());
     if (axis !== 'horizontal-tb') return { vertical };
@@ -104,6 +108,7 @@ export async function configure(page, scenario, clip) {
     await swipe(cdp, x, y, width * (up ? -0.9 : 0.9), 0);
     return { vertical, horizontal: Number(await fader.inputValue()) };
   };
+  return { swipe: adjust, stripScroll };
 }
 
 export async function finish(page, scenario) {
@@ -144,22 +149,25 @@ export async function finish(page, scenario) {
   });
 }
 
-export function verify(scenario, state, errors, gains) {
+export function verify(scenario, state, errors) {
   assert.equal(state.visible, 'visible');
   assert.deepEqual([...errors, ...state.errors], []);
   if (scenario.camera) assert.ok(state.cam?.[2] > 0);
   if (scenario.media) assert.deepEqual(state.media, [576, 1024, true, false, true]);
   if (scenario.audio) assert.deepEqual(state.audio?.slice(0, 2), ['running', 2]);
-  if (scenario.master) {
-    assert.equal(state.cancelled, 0, 'Master gesture cancelled');
-    const controls = gains.filter(g => g.horizontal !== undefined);
-    assert.equal(state.marks, 2 * (gains.length + controls.length));
-    if (controls.length) {
-      console.warn(`::warning title=P0 ${scenario.id}::Horizontal range on this WebView. Y and X gains are reported separately; vertical behavior not validated.`);
-      assert.ok(new Set(controls.map(g => g.horizontal)).size > 1, 'Master X did not move');
-    } else {
-      assert.ok(new Set(gains.map(g => g.vertical)).size > 1, 'Master Y did not move');
-    }
-  }
   if (scenario.rec) assert.ok(state.rec?.[0] === 1 && state.rec[1] > 0, 'REC not saved');
+}
+
+export function verifyTouch(scenario, state, gains, stripScroll) {
+  if (!scenario.master) return;
+  assert.equal(state.cancelled, 0, 'Master gesture cancelled');
+  const controls = gains.filter(g => g.horizontal !== undefined);
+  assert.equal(state.marks, 2 * (gains.length + controls.length));
+  if (controls.length) {
+    console.warn(`::warning title=P0 ${scenario.id}::Horizontal range on this WebView. Y and X gains are reported separately; vertical behavior not validated.`);
+    assert.ok(new Set(controls.map(g => g.horizontal)).size > 1, 'Master X did not move');
+  } else {
+    assert.ok(new Set(gains.map(g => g.vertical)).size > 1, 'Master Y did not move');
+  }
+  assert.ok(stripScroll.after > stripScroll.before, 'touch did not scroll the strips');
 }

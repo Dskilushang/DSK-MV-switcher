@@ -5,7 +5,7 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _android } from 'playwright-core';
 import { app, hostPid, observe, shell } from './observe.mjs';
-import { configure, finish, scenarios, verify } from './scenarios.mjs';
+import { configure, finish, scenarios, verify, verifyTouch } from './scenarios.mjs';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
@@ -35,7 +35,7 @@ async function run(scenario) {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('crash', () => errors.push('renderer crash'));
-  const swipe = await configure(page, scenario, clip).catch(async error => {
+  const { swipe, stripScroll } = await configure(page, scenario, clip).catch(async error => {
     // Only on the disposable AVD; don't publish the mixed diagnostic journal.
     const alert = await page.locator('[role=alert]').allTextContents().catch(() => []);
     throw new Error(`${id} setup: ${error.message} ${alert.join(' ')}`);
@@ -69,12 +69,20 @@ async function run(scenario) {
     hostRss: series(r => r.host.rssKb), rendererRss: series(r => r.renderers[0].rssKb),
     available: series(r => r.memAvailableKb), minAvailable: Math.min(...rows.map(r => r.memAvailableKb)),
     resumedCount: rows.filter(r => r.resumed).length, maxSampleMs: Math.max(...rows.map(r => r.sampleMs)),
-    gains, state, errors
+    stripScroll, gains, state, errors
   };
   log(summary);
   console.log(`::notice title=P0 ${id} (KiB first/max/last)::${JSON.stringify(summary)}`);
   assert.equal(state.build, process.env.GITHUB_RUN_ID);
-  verify(scenario, state, errors, gains);
+  verify(scenario, state, errors);
+  // A missed gesture is a failed UI check, not a lost process. Keep measuring
+  // the remaining cases and check REC before failing the job for this reason.
+  try {
+    verifyTouch(scenario, state, gains, stripScroll);
+  } catch (error) {
+    console.error(`::error title=P0 ${id} touch::${error.message}`);
+    appendFileSync(`${out}/touch-errors.txt`, `${id}: ${error.message}\n`);
+  }
 }
 
 // Separate opt-in negative control, never mixed with spontaneous exits. The

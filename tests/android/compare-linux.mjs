@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { configure, finish, scenarios, verify } from './scenarios.mjs';
+import { configure, finish, scenarios, verify, verifyTouch } from './scenarios.mjs';
 
 const [, , file, ...ids] = process.argv;
 if (process.platform !== 'linux' || !file || ids.some(id => !scenarios.some(s => s.id === id))) {
@@ -56,7 +56,7 @@ for (const scenario of scenarios.filter(s => !ids.length || ids.includes(s.id)))
     });
     if (fallback) await page.addInitScript(() => Object.defineProperty(window, 'VideoFrame', { value: undefined }));
     await page.goto('https://dsk.invalid/');
-    const swipe = await configure(page, scenario, clip);
+    const { swipe, stripScroll } = await configure(page, scenario, clip);
     await delay(2000);
     const session = await browser.newBrowserCDPSession();
     const { processInfo } = await session.send('SystemInfo.getProcessInfo');
@@ -72,8 +72,9 @@ for (const scenario of scenarios.filter(s => !ids.length || ids.includes(s.id)))
       assert.equal(row.renderer.pid, rows[0].renderer.pid);
     }
     const state = await finish(page, scenario);
-    console.log(JSON.stringify({ id: scenario.id, fallback, state, errors }));
-    verify(scenario, state, errors, rows.map(r => r.gain).filter(Boolean));
+    console.log(JSON.stringify({ id: scenario.id, fallback, stripScroll, state, errors }));
+    verify(scenario, state, errors);
+    verifyTouch(scenario, state, rows.map(r => r.gain).filter(Boolean), stripScroll);
   } finally {
     await browser.close();
   }

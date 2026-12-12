@@ -89,3 +89,7 @@ adb pull /sdcard/Movies/DSK-MV "$RUNNER_TEMP/rec"
 recording=$(find "$RUNNER_TEMP/rec" -name '*.webm' -print -quit)
 "$ffmpeg" -nostdin -xerror -i "$recording" -map 0:v:0 -map 0:a:0 -f null - 2> "$stage_log"
 echo "::notice title=P0 REC decoded::$(grep -m 2 -E 'Stream #0:.*(Video|Audio):' "$stage_log" | tr '\r\n' ' ')"
+if [[ -s $out/touch-errors.txt ]]; then
+  cat "$out/touch-errors.txt" >&2
+  exit 1
+fi
