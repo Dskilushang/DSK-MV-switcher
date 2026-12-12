@@ -66,16 +66,30 @@ export default function App() {
   const removeMediaFile = () => {
     const video = mediaVideoRef.current;
     video?.pause();
-    if (video) video.currentTime = 0;
     if (mediaAudioRoutedChannel !== null) {
       mediaAudioRouteRef.current?.disconnect(mediaAudioRoutedChannel);
       setMediaAudioRoutedChannel(null);
     }
+    recordDiagnostic('info', 'media', 'Média retiré');
     setMediaUrl(null);
+    setMediaAudioError('');
     setMediaFileName('');
     setMediaCurrentTime(0);
     setMediaDuration(0);
     setIsMediaPlaying(false);
+  };
+
+  const playMedia = async () => {
+    const video = mediaVideoRef.current;
+    if (!video || !mediaUrl) return;
+    try {
+      await video.play();
+    } catch (error) {
+      // Removing/replacing a source or pressing PAUSE can abort a pending play().
+      if (video.getAttribute('src') !== mediaUrl || (error instanceof DOMException && error.name === 'AbortError')) return;
+      recordDiagnostic('error', 'media', 'Échec de lecture MEDIA', error);
+      setMediaAudioError(error instanceof Error ? error.message : 'Lecture impossible.');
+    }
   };
 
   const routeMediaAudio = () => {
@@ -103,8 +117,17 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!mediaUrl) return;
+    const video = mediaVideoRef.current;
     return () => {
-      if (mediaUrl) URL.revokeObjectURL(mediaUrl);
+      // Revoking the blob alone leaves the old frames/decoder attached. Do not
+      // unload a replacement that React already assigned to this same element.
+      if (video && (!video.hasAttribute('src') || video.getAttribute('src') === mediaUrl)) {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      }
+      URL.revokeObjectURL(mediaUrl);
     };
   }, [mediaUrl]);
   
@@ -363,8 +386,18 @@ export default function App() {
   };
 
   // --- CAMÉRA LOCALE ---
+  const cameraSession = useRef<AbortController | null>(null);
+  const production = useRef({ appHadLive: isLive, appHadRecording: isRecording });
+  production.current = { appHadLive: isLive, appHadRecording: isRecording };
+
+  const releaseCamera = useCallback(() => {
+    cameraSession.current?.abort();
+    cameraSession.current = null;
+  }, []);
+  useEffect(() => releaseCamera, [releaseCamera]);
+
   const startCamera = async () => {
-    if (cameraStatus === 'requesting' || cameraStream) return;
+    if (cameraSession.current) return;
     setCameraError('');
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraStatus('error');
@@ -372,33 +405,49 @@ export default function App() {
       return;
     }
 
+    const session = new AbortController();
+    cameraSession.current = session;
+    const { signal } = session;
     setCameraStatus('requesting');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' } },
         audio: false
       });
-      setCameraStream(stream);
+      // getUserMedia itself cannot be cancelled during the permission prompt.
+      const stopTracks = () => stream.getTracks().forEach((track) => track.stop());
+      if (signal.aborted) {
+        stopTracks();
+        return;
+      }
+      signal.addEventListener('abort', stopTracks, { once: true });
+      if (!stream.active) throw new Error('La caméra a interrompu son flux.');
       stream.getVideoTracks().forEach((track) => {
         recordDiagnostic('info', 'camera', 'Piste caméra activée', { label: track.label, readyState: track.readyState, settings: track.getSettings() });
         track.addEventListener('ended', () => {
+          if (signal.aborted) return;
           recordDiagnostic('error', 'camera', 'Piste caméra terminée', {
             id: track.id, label: track.label, readyState: track.readyState,
-            visibilityState: document.visibilityState, appHadLive: isLive, appHadRecording: isRecording,
+            visibilityState: document.visibilityState, ...production.current,
             remainingVideoTracks: stream.getVideoTracks().map((item) => ({ id: item.id, readyState: item.readyState, muted: item.muted, enabled: item.enabled }))
           });
+          releaseCamera();
+          setCameraStream(null);
           setCameraStatus('error');
           setCameraError('La caméra a interrompu son flux. Appuyez sur Réessayer.');
-        });
+        }, { signal });
         track.addEventListener('mute', () => recordDiagnostic('warning', 'camera', 'Piste caméra mise en pause par le système', {
-          id: track.id, label: track.label, visibilityState: document.visibilityState, appHadLive: isLive, appHadRecording: isRecording
-        }));
+          id: track.id, label: track.label, visibilityState: document.visibilityState, ...production.current
+        }), { signal });
         track.addEventListener('unmute', () => recordDiagnostic('info', 'camera', 'Piste caméra réactivée', {
           id: track.id, label: track.label, visibilityState: document.visibilityState
-        }));
+        }), { signal });
       });
+      setCameraStream(stream);
       setCameraStatus('active');
     } catch (err) {
+      if (signal.aborted) return;
+      releaseCamera();
       const error = err instanceof Error ? err : new Error("Échec de l'activation de la caméra.");
       const messages: Record<string, string> = {
         NotAllowedError: "Accès caméra refusé par Android. Vérifiez l'autorisation Caméra de l'application.",
@@ -413,7 +462,7 @@ export default function App() {
   };
 
   const stopCamera = () => {
-    cameraStream?.getTracks().forEach((track) => track.stop());
+    releaseCamera();
     setCameraStream(null);
     setCameraStatus('idle');
     setCameraError('');
@@ -423,19 +472,18 @@ export default function App() {
   useEffect(() => {
     if (!cameraStream || !localVideoRef.current) return;
     const video = localVideoRef.current;
+    const session = cameraSession.current;
     video.srcObject = cameraStream;
-    void video.play().catch(() => {
-      setCameraError("Le flux caméra est actif, mais la lecture vidéo a échoué.");
+    void video.play().catch((error) => {
+      if (cameraSession.current !== session || video.srcObject !== cameraStream) return;
+      recordDiagnostic('error', 'camera', 'Échec de lecture caméra', error);
+      releaseCamera();
+      setCameraStream(null);
+      setCameraError("Lecture de la caméra impossible. Appuyez sur Réessayer.");
       setCameraStatus('error');
     });
     return () => { video.srcObject = null; };
-  }, [cameraStream]);
-
-  useEffect(() => {
-    return () => {
-      cameraStream?.getTracks().forEach(track => track.stop());
-    };
-  }, [cameraStream]);
+  }, [cameraStream, releaseCamera]);
 
   // --- RÉCEPTION DES CAMÉRAS DISTANTES ---
   const createCameraReceiver = () => new CameraLanReceiver(
@@ -1199,7 +1247,10 @@ export default function App() {
           
           <button onClick={() => setIsFrozen(!isFrozen)} disabled={isAutoTransitioning} className={`w-12 h-10 rounded text-[9px] font-bold disabled:opacity-40 ${isFrozen ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-400'}`}>FREEZE</button>
           <button onClick={() => setIsAudioPanelOpen(true)} className="w-12 h-10 rounded text-[9px] font-bold bg-amber-700 text-white border border-amber-500">AUDIO</button>
-          <button onClick={() => setIsMediaPanelOpen(true)} className={`w-12 h-10 rounded text-[9px] font-bold border ${mediaUrl ? 'bg-sky-700 border-sky-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-400'}`}>MEDIA</button>
+          <button onClick={() => {
+            setMediaCurrentTime(mediaVideoRef.current?.currentTime ?? 0);
+            setIsMediaPanelOpen(true);
+          }} className={`w-12 h-10 rounded text-[9px] font-bold border ${mediaUrl ? 'bg-sky-700 border-sky-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-400'}`}>MEDIA</button>
         </div>
 
         {/* CENTRE : MultiView */}
@@ -1212,17 +1263,33 @@ export default function App() {
             <div className="relative min-w-0 min-h-0 bg-slate-950 border border-emerald-600 rounded overflow-hidden">
               <video ref={previewMonitorRef} autoPlay playsInline muted className="absolute inset-0 w-full h-full object-contain" />
               <video
+                id="media-player"
                 ref={mediaVideoRef}
                 src={mediaUrl || undefined}
                 loop={mediaLoop}
                 preload="metadata"
                 playsInline
                 muted={mediaAudioRoutedChannel === null}
-                onError={() => setMediaAudioError('Format vidéo ou codec non pris en charge par cet appareil.')}
-                onLoadedMetadata={(event) => setMediaDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)}
-                onTimeUpdate={(event) => setMediaCurrentTime(event.currentTarget.currentTime)}
-                onPlay={() => setIsMediaPlaying(true)}
-                onPause={() => setIsMediaPlaying(false)}
+                onError={(event) => {
+                  if (!mediaUrl) return;
+                  recordDiagnostic('error', 'media', 'Erreur du lecteur MEDIA', { code: event.currentTarget.error?.code });
+                  setMediaAudioError('Format vidéo ou codec non pris en charge par cet appareil.');
+                }}
+                onLoadedMetadata={({ currentTarget: video }) => {
+                  setMediaDuration(Number.isFinite(video.duration) ? video.duration : 0);
+                  recordDiagnostic('info', 'media', 'Média chargé', { width: video.videoWidth, height: video.videoHeight });
+                }}
+                onTimeUpdate={(event) => {
+                  if (isMediaPanelOpen) setMediaCurrentTime(event.currentTarget.currentTime);
+                }}
+                onPlay={() => {
+                  recordDiagnostic('info', 'media', 'Lecture MEDIA', { loop: mediaLoop, channel: mediaAudioRoutedChannel });
+                  setIsMediaPlaying(true);
+                }}
+                onPause={() => {
+                  if (mediaUrl) recordDiagnostic('info', 'media', 'Pause MEDIA');
+                  setIsMediaPlaying(false);
+                }}
                 onEnded={() => setIsMediaPlaying(false)}
                 className={`absolute inset-0 h-full w-full object-contain ${previewChannel === 9 ? 'block' : 'hidden'}`}
               />
@@ -1238,7 +1305,7 @@ export default function App() {
               <div key={channel} onClick={() => !isFrozen && !isAutoTransitioning && setPreviewChannel(channel)} className={`relative bg-slate-900 rounded border-2 ${isP ? 'border-red-500' : isV ? 'border-green-500' : 'border-slate-800'} overflow-hidden cursor-pointer pointer-events-auto`}>
                 {channel === 1 ? (
                   <div className="absolute inset-0 flex items-center justify-center bg-slate-900">
-                    {cameraStream ? <video ref={localVideoRef} autoPlay playsInline muted className="absolute inset-0 w-full h-full object-cover" /> : <div className="z-20 flex flex-col items-center gap-1 px-1"><span className="text-[9px] text-slate-400">{cameraStatus === 'error' ? 'ERREUR CAMÉRA' : 'CAMÉRA LOCALE INACTIVE'}</span><button onClick={(event) => { event.stopPropagation(); void startCamera(); }} disabled={cameraStatus === 'requesting'} className="bg-red-600 disabled:bg-slate-600 text-white px-2 py-1 rounded text-[10px] pointer-events-auto">{cameraStatus === 'requesting' ? 'Activation…' : cameraStatus === 'error' ? 'Réessayer' : 'Activer'}</button>{cameraError && <span role="alert" className="max-w-full text-center text-[8px] leading-tight text-red-300">{cameraError}</span>}</div>}
+                    {cameraStream ? <video id="local-camera" ref={localVideoRef} autoPlay playsInline muted className="absolute inset-0 w-full h-full object-cover" /> : <div className="z-20 flex flex-col items-center gap-1 px-1"><span className="text-[9px] text-slate-400">{cameraStatus === 'error' ? 'ERREUR CAMÉRA' : 'CAMÉRA LOCALE INACTIVE'}</span><button onClick={(event) => { event.stopPropagation(); void startCamera(); }} disabled={cameraStatus === 'requesting'} className="bg-red-600 disabled:bg-slate-600 text-white px-2 py-1 rounded text-[10px] pointer-events-auto">{cameraStatus === 'requesting' ? 'Activation…' : cameraStatus === 'error' ? 'Réessayer' : 'Activer'}</button>{cameraError && <span role="alert" className="max-w-full text-center text-[8px] leading-tight text-red-300">{cameraError}</span>}</div>}
                     {cameraStream && <button onClick={(event) => { event.stopPropagation(); stopCamera(); }} className="absolute bottom-1 left-1 z-20 bg-slate-800/90 text-white px-2 py-1 rounded text-[9px]">Désactiver</button>}
                   </div>
                 ) : remoteCameraStreams[channel] ? (
@@ -1572,7 +1639,7 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-4 gap-2">
-              <button onClick={() => { const video = mediaVideoRef.current; if (video) void video.play().catch((error) => setMediaAudioError(error instanceof Error ? error.message : 'Lecture impossible.')); }} disabled={!mediaUrl} className="rounded bg-emerald-700 py-3 text-xs font-black text-white disabled:opacity-40">{isMediaPlaying ? 'EN COURS' : 'LECTURE'}</button>
+              <button onClick={() => void playMedia()} disabled={!mediaUrl} className="rounded bg-emerald-700 py-3 text-xs font-black text-white disabled:opacity-40">{isMediaPlaying ? 'EN COURS' : 'LECTURE'}</button>
               <button onClick={() => mediaVideoRef.current?.pause()} disabled={!mediaUrl} className="rounded bg-amber-700 py-3 text-xs font-black text-white disabled:opacity-40">PAUSE</button>
               <button onClick={() => { const video = mediaVideoRef.current; if (video) { video.pause(); video.currentTime = 0; setMediaCurrentTime(0); } }} disabled={!mediaUrl} className="rounded bg-slate-700 py-3 text-xs font-black text-white disabled:opacity-40">STOP</button>
               <button onClick={() => setMediaLoop((value) => !value)} disabled={!mediaUrl} className={`rounded py-3 text-xs font-black disabled:opacity-40 ${mediaLoop ? 'bg-sky-700 text-white' : 'bg-slate-700 text-slate-300'}`}>BOUCLE {mediaLoop ? 'ON' : 'OFF'}</button>

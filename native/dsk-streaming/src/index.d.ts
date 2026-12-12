@@ -59,6 +59,12 @@ export interface VideoRecordingFinishResult {
 
 export interface NativeRuntimeDiagnostics {
   pid: number;
+  processName: string;
+  /** When the plugin first observed this host process (Unix milliseconds). */
+  processObservedAt: number;
+  /** Zero until a previous host process has been observed on this device. */
+  previousPid: number;
+  previousObservedAt: number;
   sdkInt: number;
   processPssKb: number;
   dalvikPssKb: number;
@@ -74,6 +80,7 @@ export interface NativeRuntimeDiagnostics {
   systemThresholdBytes: number;
   /** Whether Android exposes historical process-exit reasons (API 30+). */
   historicalProcessExitInfoAvailable: boolean;
+  historicalProcessExitReadFailed?: boolean;
   /** Recent Android process exits, including native crashes, ANRs and low-memory kills. */
   historicalProcessExits: Array<{
     timestamp: number;
@@ -106,7 +113,7 @@ export interface DskStreamingPlugin extends Plugin {
   probeH264SurfaceEncoder(options?: H264EncoderProbeOptions): Promise<H264EncoderProbeResult>;
   /** Save a complete JSON diagnostics report to the public Downloads/DSK-MV folder on Android 10+. */
   saveDiagnosticsReport(options: { filename: string; content: string }): Promise<{ saved: boolean; uri: string; filename: string }>;
-  /** Read uncaught native Android exceptions persisted by the previous process session. */
+  /** Read the bounded native journal (lifecycle events and exceptions across processes). */
   getNativeCrashLog(): Promise<{ content: string }>;
   /** Clear the persisted native Android exception log after it has been exported. */
   clearNativeCrashLog(): Promise<{ cleared: boolean }>;

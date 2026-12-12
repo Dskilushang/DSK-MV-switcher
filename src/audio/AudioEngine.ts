@@ -39,6 +39,7 @@ export type AudioEngineOptions = {
 
 export const DEFAULT_AUDIO_CHANNEL_COUNT = 8;
 export const MAX_AUDIO_CHANNEL_COUNT = 32;
+const METER_FFT_SIZE = 2048;
 
 /**
  * Web Audio based mixer core.
@@ -52,6 +53,9 @@ export class AudioEngine {
   private readonly ownsContext: boolean;
   private readonly channels = new Map<number, ChannelGraph>();
   private readonly mediaElementSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
+  // readMeter consumes the samples synchronously. L/R and all ISO readings
+  // return numbers, not views into this buffer, so they can safely share it.
+  private readonly meterSamples = new Float32Array(METER_FFT_SIZE);
   private readonly masterGain: GainNode;
   private readonly monitorGain: GainNode;
   private readonly masterAnalyser: AnalyserNode;
@@ -82,12 +86,12 @@ export class AudioEngine {
     this.monitorGain = this.context.createGain();
     this.monitorGain.gain.value = 0;
     this.masterAnalyser = this.context.createAnalyser();
-    this.masterAnalyser.fftSize = 2048;
+    this.masterAnalyser.fftSize = METER_FFT_SIZE;
     this.masterSplitter = this.context.createChannelSplitter(2);
     this.masterLeftAnalyser = this.context.createAnalyser();
     this.masterRightAnalyser = this.context.createAnalyser();
-    this.masterLeftAnalyser.fftSize = 2048;
-    this.masterRightAnalyser.fftSize = 2048;
+    this.masterLeftAnalyser.fftSize = METER_FFT_SIZE;
+    this.masterRightAnalyser.fftSize = METER_FFT_SIZE;
     this.programDestination = this.context.createMediaStreamDestination();
 
     this.masterGain.connect(this.masterAnalyser);
@@ -421,8 +425,8 @@ export class AudioEngine {
     const isoPreDestination = this.context.createMediaStreamDestination();
     const isoPostDestination = this.context.createMediaStreamDestination();
 
-    preFaderAnalyser.fftSize = 2048;
-    analyser.fftSize = 2048;
+    preFaderAnalyser.fftSize = METER_FFT_SIZE;
+    analyser.fftSize = METER_FFT_SIZE;
 
     inputGain.connect(preFaderAnalyser);
     preFaderAnalyser.connect(isoPreDestination);
@@ -455,7 +459,7 @@ export class AudioEngine {
   }
 
   private readMeter(analyser: AnalyserNode): AudioMeterReading {
-    const samples = new Float32Array(analyser.fftSize);
+    const samples = this.meterSamples;
     analyser.getFloatTimeDomainData(samples);
 
     let sumSquares = 0;

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { clearDiagnostics, exportDiagnostics, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
 import { Capacitor } from '@capacitor/core';
 import { DskStreaming } from '@dsk-mv/native-streaming';
 
@@ -109,25 +109,31 @@ export default function SystemPanel(props: SystemPanelProps) {
   const [activeTab, setActiveTab] = useState<'overview' | 'profiles' | 'devices' | 'diagnostics'>('overview');
   const [online, setOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [orientation, setOrientation] = useState('Non détectée');
-  const [diagnosticEntries, setDiagnosticEntries] = useState<DiagnosticEntry[]>(() => getDiagnosticEntries());
+  const [diagnosticEntries, setDiagnosticEntries] = useState<DiagnosticEntry[]>([]);
   const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
   const [diagnosticsExportMessage, setDiagnosticsExportMessage] = useState('');
-  const lastNativeLogRef = useRef('');
-
-  useEffect(() => subscribeDiagnostics(() => setDiagnosticEntries(getDiagnosticEntries())), []);
+  const [nativeLog, setNativeLog] = useState('');
+  const showDiagnostics = open && activeTab === 'diagnostics';
 
   useEffect(() => {
-    if (!open || !Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+    if (!showDiagnostics) return;
+    const refresh = () => setDiagnosticEntries(getDiagnosticEntries());
+    refresh();
+    return subscribeDiagnostics(refresh);
+  }, [showDiagnostics]);
+
+  useEffect(() => {
+    if (!showDiagnostics || Capacitor.getPlatform() !== 'android') return;
     let cancelled = false;
+    // Keep the bounded native journal separate. It contains INFO messages from
+    // the current process too, not necessarily a crash in the previous session.
     void DskStreaming.getNativeCrashLog().then(({ content }) => {
-      if (cancelled || !content.trim() || lastNativeLogRef.current === content) return;
-      lastNativeLogRef.current = content;
-      recordDiagnostic('fatal', 'android-native', 'Journal natif Android récupéré depuis le stockage de la session précédente', { nativeLog: content });
+      if (!cancelled) setNativeLog(content);
     }).catch((error) => {
       if (!cancelled) recordDiagnostic('warning', 'android-native', 'Lecture du journal natif Android impossible', error);
     });
     return () => { cancelled = true; };
-  }, [open]);
+  }, [showDiagnostics]);
 
   const downloadDiagnostics = async () => {
     if (isExportingDiagnostics) return;
@@ -135,20 +141,15 @@ export default function SystemPanel(props: SystemPanelProps) {
     setDiagnosticsExportMessage('');
     const filename = 'DSK-MV-diagnostics-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
     try {
-      let report: Record<string, unknown> = JSON.parse(exportDiagnostics()) as Record<string, unknown>;
       if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
-        try {
-          const nativeLog = await DskStreaming.getNativeCrashLog();
-          report = { ...report, nativeAndroidLog: nativeLog.content || '', nativeAndroidLogIncluded: true };
-        } catch (error) {
-          report = { ...report, nativeAndroidLog: null, nativeAndroidLogIncluded: false, nativeAndroidLogReadError: error instanceof Error ? error.message : String(error) };
-        }
-        const result = await DskStreaming.saveDiagnosticsReport({ filename, content: JSON.stringify(report, null, 2) });
+        const log = await DskStreaming.getNativeCrashLog().then(({ content }) => ({ nativeAndroidLog: content }))
+          .catch((error) => ({ nativeAndroidLog: null, nativeAndroidLogReadError: error instanceof Error ? error.message : String(error) }));
+        const result = await DskStreaming.saveDiagnosticsReport({ filename, content: exportDiagnostics(log) });
         if (!result.saved || !result.uri) throw new Error('Android n’a pas confirmé l’enregistrement du fichier.');
         setDiagnosticsExportMessage('Rapport enregistré : Téléchargements/DSK-MV/' + result.filename);
         recordDiagnostic('info', 'diagnostics-export', 'Rapport JSON enregistré dans Téléchargements/DSK-MV', { uri: result.uri, filename: result.filename });
       } else {
-        const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+        const blob = new Blob([exportDiagnostics()], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
         anchor.href = url;
@@ -274,6 +275,7 @@ export default function SystemPanel(props: SystemPanelProps) {
   };
 
   if (!open) return null;
+  const process = showDiagnostics ? getAndroidProcessReport() : null;
 
   return (
     <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/85 p-3">
@@ -364,6 +366,7 @@ export default function SystemPanel(props: SystemPanelProps) {
                   <button onClick={() => void downloadDiagnostics()} disabled={isExportingDiagnostics} className="rounded bg-sky-700 px-3 py-2 text-[9px] font-black text-white disabled:cursor-wait disabled:opacity-50">{isExportingDiagnostics ? "EXPORT…" : "EXPORTER JSON"}</button>
                   <button onClick={() => {
                     clearDiagnostics();
+                    setNativeLog('');
                     if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
                       void DskStreaming.clearNativeCrashLog().catch((error) => recordDiagnostic('warning', 'android-native', 'Impossible d’effacer le journal natif', error));
                     }
@@ -371,7 +374,23 @@ export default function SystemPanel(props: SystemPanelProps) {
                   }} className="rounded bg-slate-700 px-3 py-2 text-[9px] font-black text-white">EFFACER</button>
                 </div>
               </div>
-              <p className="text-[9px] text-slate-500">Le journal conserve les erreurs JavaScript, promesses rejetées, événements caméra/audio, changements réseau et passages arrière-plan/premier plan. Les exceptions Java/Kotlin non interceptées sont aussi conservées côté Android et récupérées à la prochaine ouverture. Les arrêts forcés par le système (OOM killer) et les crashs natifs bas niveau peuvent rester invisibles à l’application.</p>
+              {process && (
+                <div className="rounded-lg border border-slate-700 bg-slate-900 p-3 text-[10px] text-slate-300">
+                  <strong>ANDROID · PID {process.pid}</strong>
+                  <p>{!process.historyAvailable ? 'Historique Android indisponible.'
+                    : !process.previousPid ? 'Pas encore de processus précédent identifié.'
+                    : process.previousExit
+                      ? `PID précédent ${process.previousPid} · ${process.previousExit.reason} · statut ${process.previousExit.status} · ${new Date(process.previousExit.timestamp).toLocaleString()}`
+                      : `PID précédent ${process.previousPid} · aucune sortie correspondante dans l’historique Android.`}</p>
+                </div>
+              )}
+              {nativeLog && (
+                <details className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-[10px] text-slate-300">
+                  <summary className="cursor-pointer">Journal natif Android · activité, mémoire, WebView et exceptions</summary>
+                  <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words">{nativeLog}</pre>
+                </details>
+              )}
+              <p className="text-[9px] text-slate-500">Après une fermeture inattendue, exportez le rapport avant d’effacer les traces. L’historique Android (11 et supérieur) ne couvre pas toutes les interruptions.</p>
               {diagnosticsExportMessage && <p role="status" className={`rounded border px-3 py-2 text-[10px] ${diagnosticsExportMessage.startsWith("Échec") ? "border-red-800 bg-red-950/40 text-red-300" : "border-emerald-800 bg-emerald-950/30 text-emerald-300"}`}>{diagnosticsExportMessage}</p>}
               <div className="max-h-[48dvh] space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-black/40 p-2">
                 {diagnosticEntries.slice().reverse().slice(0, 100).map((entry) => (
