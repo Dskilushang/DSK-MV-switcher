@@ -19,6 +19,7 @@ assert.ok(device);
 
 async function run(scenario) {
   const { id } = scenario;
+  console.log(`Configuring scenario ${id}`);
   // Explicit cold starts are OUTSIDE the measurements. No retry after a loss.
   log({ id, coldStart: new Date().toISOString() });
   shell(`am start -W -S -n ${app}/.MainActivity`);
@@ -29,7 +30,11 @@ async function run(scenario) {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('crash', () => errors.push('renderer crash'));
-  const swipe = await configure(page, scenario, clip);
+  const swipe = await configure(page, scenario, clip).catch(async error => {
+    // Only on the disposable AVD; don't publish the mixed diagnostic journal.
+    const alert = await page.locator('[role=alert]').allTextContents().catch(() => []);
+    throw new Error(`${id} setup: ${error.message} ${alert.join(' ')}`);
+  });
   await delay(2000);
   const rows = [];
   const gains = [];
@@ -39,7 +44,12 @@ async function run(scenario) {
     assert.notEqual(row.resumed, false, 'DSK no longer resumed');
     assert.equal(row.renderers.length, 1, 'expected one DSK-bound renderer');
     if (rows.length) assert.equal(row.renderers[0].pid, rows[0].renderers[0].pid, 'renderer replaced');
-    for (const p of [row.host, ...row.renderers]) assert.ok(p.pssKb > 0 && p.rssKb > 0, 'missing meminfo');
+    for (const p of [row.host, ...row.renderers]) {
+      if (!(p.pssKb > 0 && p.rssKb > 0)) {
+        const dump = shell(`dumpsys meminfo --local -s ${p.pid}`);
+        throw new Error(`Missing sample: ${JSON.stringify(row)}; Android: ${dump.slice(0, 1400)}`);
+      }
+    }
     rows.push(row);
   }, async t => {
     if (swipe && t % 10 === 0) gains.push(await swipe(gains.length % 2 === 0));

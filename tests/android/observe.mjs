@@ -32,7 +32,7 @@ export function rendererPids(services, host) {
 // Keep unavailable fields null, never a misleading zero. Check the identity
 // again because the process can die between service discovery and meminfo.
 export function parseMemory(text, pid, role) {
-  const header = text.match(/MEMINFO in pid (\d+) \[([^\]]+)\]/);
+  const header = text.match(/MEMINFO in pid\s+(\d+)\s+\[([^\]]+)\]/);
   const matches = Number(header?.[1]) === pid && (role === 'host'
     ? header[2] === app : header[2].includes(':sandboxed_process'));
   const value = regex => {
@@ -50,7 +50,9 @@ function sample() {
   const resumed = focus ? focus[1].includes(` ${app}/`) : null;
   const available = shell('cat /proc/meminfo').match(/MemAvailable:\s+(\d+)/);
   const pids = pid ? rendererPids(shell('dumpsys activity services'), pid) : [];
-  const read = (id, role) => parseMemory(shell(`dumpsys meminfo -s ${id}`), id, role);
+  // --local uses system_server's table without asking ActivityThread to GC
+  // or relying on an IPC response from a WebView sandbox under pressure.
+  const read = (id, role) => parseMemory(shell(`dumpsys meminfo --local -s ${id}`), id, role);
   const host = pid ? read(pid, 'host') : null;
   const renderers = pids.map(id => read(id, 'renderer'));
   return {
