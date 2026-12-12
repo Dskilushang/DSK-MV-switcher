@@ -7,12 +7,54 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      review_p0:
+        description: Lire les deux relevés interrompus du banc Android
+        type: boolean
+        default: false
       android_p0:
         description: Mesurer les huit scénarios sur émulateur Android 14 (environ 15 minutes)
         type: boolean
         default: false
 
 jobs:
+  review-p0-evidence:
+    # One-off, read-only comparison of the two partial lab captures on this branch.
+    if: github.event_name == 'workflow_dispatch' && inputs.review_p0
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    strategy:
+      matrix:
+        source: [49018314417, 49018826183]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsk-p0-android-34
+          path: ${{ runner.temp }}/evidence
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.source }}
+      - name: Recouper les PID avec les sorties et le journal système de l'AVD
+        working-directory: ${{ runner.temp }}/evidence
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, re
+          def lines(name):
+              return Path(name).read_text(errors='replace').splitlines() if Path(name).is_file() else []
+          def show(label, data):
+              message = json.dumps(data, ensure_ascii=True).replace('%', '%25')
+              print(f'::notice title={label}::{message[:5800]}')
+          rows = [json.loads(s) for s in lines('matrix.ndjson') if s.startswith('{')]
+          samples = [r for r in rows if 't' in r]
+          show('Samples', [r for r in rows if 'coldStart' in r] + samples[:1] + samples[-3:])
+          show('Exit history', lines('exits.txt')[:30])
+          show('Native', [s for s in lines('native.txt') if s and not s.startswith('---')][:32])
+          log = lines('logcat.txt')
+          show('Process', [s for s in log if re.search('dskmv|SandboxedProcess|sandboxed_process', s, re.I)][-24:])
+          show('System', [s for s in log if re.search('crash|am_kill|low memory|lmkd|lowmemorykiller|fatal|signal|chromium|AndroidRuntime|am_anr|tombstone', s, re.I)][-25:])
+          show('End of Logcat', log[-22:])
+          PY
+
   android-p0:
     if: github.event_name == 'workflow_dispatch' && inputs.android_p0
     needs: build
@@ -43,6 +85,7 @@ jobs:
           retention-days: 14
 
   build-camera-companion:
+    if: ${{ !inputs.review_p0 }}
     name: Build DSK Camera Android
     runs-on: ubuntu-latest
     defaults:
@@ -118,6 +161,7 @@ jobs:
           name: dsk-camera-android-debug
           path: camera-companion/android/app/build/outputs/apk/debug/app-debug.apk
   build:
+    if: ${{ !inputs.review_p0 }}
     runs-on: ubuntu-latest
     steps:
       - name: Récupérer le code
