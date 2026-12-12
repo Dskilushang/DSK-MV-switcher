@@ -6,8 +6,41 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      android_p0:
+        description: Mesurer les huit scénarios sur émulateur Android 14 (environ 15 minutes)
+        type: boolean
+        default: false
 
 jobs:
+  android-p0:
+    if: github.event_name == 'workflow_dispatch' && inputs.android_p0
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsk-r8-apk-debug
+          path: ${{ runner.temp }}/apk
+      - run: npm ci --ignore-scripts
+      - name: Observer les processus DSK et WebView sur Android 14
+        run: bash tests/android/avd.sh
+      - name: Conserver les mesures et journaux de l’émulateur
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-p0-android-34
+          path: ${{ runner.temp }}/p0
+          retention-days: 14
 
   build-camera-companion:
     name: Build DSK Camera Android
