@@ -4,8 +4,18 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 export ANDROID_SERIAL=emulator-5554
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
 out="$RUNNER_TEMP/p0"
-mkdir -p "$out"
+mkdir -p "$out" "$ANDROID_AVD_HOME"
+# Surface the failing stage in Checks even when the emulator never boots.
+report_failure() {
+  local detail=''
+  if [[ -n ${stage_log:-} && -f $stage_log ]]; then
+    detail=$(tail -c 1200 "$stage_log" | tr '\r\n' ' ')
+  fi
+  echo "::error title=Android P0::avd.sh:$1 $detail"
+}
+trap 'report_failure "$LINENO"' ERR
 node --test tests/android/observe.test.mjs
 
 # Create the same muted-in-app, portrait VP8/Opus source for each MEDIA case.
@@ -21,18 +31,23 @@ fi
 image='system-images;android-34;google_apis;x86_64'
 sudo chgrp "$(id -gn)" /dev/kvm
 sudo chmod g+rw /dev/kvm
-sdkmanager --install 'emulator' "$image"
-echo no | avdmanager create avd -n dskP0 -k "$image" -d pixel_2
+stage_log="$out/sdk.txt"
+sdkmanager --install 'emulator' "$image" > "$stage_log" 2>&1
+stage_log="$out/avd.txt"
+avd="$ANDROID_AVD_HOME/dskP0.avd"
+avdmanager create avd -n dskP0 -k "$image" -p "$avd" -d pixel_2 <<< no > "$stage_log" 2>&1
 # Landscape is set by the APK, not by rotating the emulator during the run.
-cat >> "$HOME/.android/avd/dskP0.avd/config.ini" <<'AVD'
+sed -i -E '/^hw\.(lcd\.(width|height|density)|audio(Input|Output))\s*=/d' "$avd/config.ini"
+cat >> "$avd/config.ini" <<'AVD'
 hw.lcd.width=800
 hw.lcd.height=1440
 hw.lcd.density=320
 hw.audioInput=yes
 hw.audioOutput=yes
 AVD
+stage_log="$out/emulator.txt"
 emulator -avd dskP0 -port 5554 -no-snapshot -no-window -no-boot-anim -accel on \
-  -memory 2048 -cores 2 -gpu swiftshader_indirect -camera-back emulated -camera-front none > "$out/emulator.txt" 2>&1 &
+  -memory 2048 -cores 2 -gpu swiftshader_indirect -camera-back emulated -camera-front none > "$stage_log" 2>&1 &
 trap 'adb emu kill || true' EXIT
 timeout 240s bash -c 'adb wait-for-device; until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
 [[ $(adb shell getprop ro.kernel.qemu) == 1 ]]
@@ -54,8 +69,11 @@ trap collect EXIT
 adb logcat -v epoch -b main -b system -b events -b crash -T 1 ActivityManager:I ActivityTaskManager:I \
   am_kill:I am_crash:I am_proc_died:I am_anr:I wm_finish_activity:I lmkd:I lowmemorykiller:I AndroidRuntime:E \
   chromium:W libc:F DEBUG:E CameraService:I MediaCodec:W AudioFlinger:W AudioRecord:W '*:S' > "$out/logcat.txt" &
-node tests/android/avd.mjs
+stage_log="$out/driver.txt"
+node tests/android/avd.mjs 2>&1 | tee "$stage_log"
 
 # Require a decodable video AND audio in the native MediaStore output.
+stage_log="$out/playback.txt"
 adb pull /sdcard/Movies/DSK-MV "$RUNNER_TEMP/rec"
-"$ffmpeg" -nostdin -xerror -i "$RUNNER_TEMP"/rec/*.webm -map 0:v:0 -map 0:a:0 -f null - 2> "$out/playback.txt"
+recording=$(find "$RUNNER_TEMP/rec" -name '*.webm' -print -quit)
+"$ffmpeg" -nostdin -xerror -i "$recording" -map 0:v:0 -map 0:a:0 -f null - 2> "$stage_log"
