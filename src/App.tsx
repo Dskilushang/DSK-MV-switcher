@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, type ChangeEvent } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, type ChangeEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { DskStreaming } from '@dsk-mv/native-streaming';
 import { Settings, Radio, MonitorPlay, Zap, Move, X } from 'lucide-react';
@@ -6,9 +6,12 @@ import TBar from './TBar';
 import DskPanel, { type DskLayer } from './DskPanel';
 import AudioMixerPanel, { type MediaAudioRoute } from './AudioMixerPanel';
 import SystemPanel from './SystemPanel';
+import { createVideoFrameReader } from './video/videoFrames';
 import { CameraLanReceiver, type CameraReceiverStatus } from './video/CameraLanReceiver';
 import { connectObs, disconnectObs, getSceneList, getObsStreamActive, registerCallbacks, setProgramScene, startObsStream, stopObsStream, type ObsStatus } from './services/obsService';
 import { installDiagnosticListeners, recordDiagnostic } from './services/diagnostics';
+
+const PROGRAM_FPS = 30;
 
 export default function App() {
   useEffect(() => {
@@ -243,14 +246,8 @@ export default function App() {
   const [streamKey, setStreamKey] = useState('');
   const [streamUrl, setStreamUrl] = useState('rtmp://a.rtmp.youtube.com/live2');
   const programCanvasRef = useRef<HTMLCanvasElement>(null);
-  // Flux de capture unique du canvas PGM, partagé par le moniteur, DIRECT et REC.
-  const pgmCaptureStreamRef = useRef<MediaStream | null>(null);
-  const programPreviewVideoRef = useRef<HTMLVideoElement>(null);
-  const programMonitorRef = useRef<HTMLVideoElement>(null);
   const previewMonitorRef = useRef<HTMLVideoElement>(null);
   const [isProgramViewOpen, setIsProgramViewOpen] = useState(false);
-  const isProgramViewOpenRef = useRef(isProgramViewOpen);
-  isProgramViewOpenRef.current = isProgramViewOpen;
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingVideoStreamRef = useRef<MediaStream | null>(null);
   const recordedChunks = useRef<Blob[]>([]);
@@ -260,64 +257,22 @@ export default function App() {
   const chromaCanvasRef = useRef<HTMLCanvasElement>(null);
   const chromaAnimationRef = useRef<number | null>(null);
 
-  // Point d'entrée unique pour créer, valider et rattacher le flux vidéo PGM partagé.
-  const syncPgmCaptureStream = useCallback((forceRecreate = false): MediaStream | null => {
-    const canvas = programCanvasRef.current;
-    if (!canvas) return null;
-
-    const current = pgmCaptureStreamRef.current;
-    const hasLiveVideo = current?.getVideoTracks().some((track) => track.readyState === 'live') ?? false;
-    const createdNew = forceRecreate || !current || !hasLiveVideo;
-    let stream = current;
-
-    if (createdNew) {
-      stream = canvas.captureStream(30);
-      pgmCaptureStreamRef.current = stream;
-      recordDiagnostic('info', 'video', 'Flux PGM partagé (re)créé à 30 FPS', {
-        videoTracks: stream.getVideoTracks().map((track) => ({
-          id: track.id,
-          readyState: track.readyState,
-          muted: track.muted
-        }))
-      });
-
-      stream.getVideoTracks().forEach((track) => {
-        track.addEventListener('ended', () => {
-          // Un ancien flux ne doit jamais déclencher une seconde recréation.
-          if (pgmCaptureStreamRef.current !== stream) return;
-          recordDiagnostic('warning', 'video', 'Piste vidéo PGM terminée : récupération du flux partagé', {
-            trackId: track.id,
-            visibilityState: document.visibilityState
-          });
-          syncPgmCaptureStream(true);
-        }, { once: true });
-      });
-    }
-
-    if (!stream) return null;
-
-    const monitorVideo = programMonitorRef.current;
-    if (monitorVideo && (createdNew || monitorVideo.srcObject !== stream)) {
-      monitorVideo.srcObject = stream;
-      void monitorVideo.play().catch((error) => {
-        recordDiagnostic('warning', 'video', 'Lecture du moniteur PGM impossible après synchronisation', {
-          message: error instanceof Error ? error.message : String(error)
-        });
-      });
-    }
-
-    const directVideo = programPreviewVideoRef.current;
-    if (isProgramViewOpenRef.current && directVideo && (createdNew || directVideo.srcObject !== stream)) {
-      directVideo.srcObject = stream;
-      void directVideo.play().catch((error) => {
-        recordDiagnostic('warning', 'video', 'Lecture de DIRECT impossible après synchronisation', {
-          message: error instanceof Error ? error.message : String(error)
-        });
-      });
-    }
-
-    return stream;
+  // Le moniteur et DIRECT affichent le même canvas. Seul REC a besoin d'une
+  // piste de capture, dont il est propriétaire (jamais de la piste audio PGM).
+  const releaseRecordingVideo = useCallback(() => {
+    const capture = recordingVideoStreamRef.current;
+    recordingVideoStreamRef.current = null;
+    capture?.getVideoTracks().forEach((track) => track.stop());
   }, []);
+
+  useEffect(() => () => {
+    const recorder = mediaRecorderRef.current;
+    try {
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+    } finally {
+      releaseRecordingVideo();
+    }
+  }, [releaseRecordingVideo]);
 
   // --- CONNEXION OBS ---
   useEffect(() => {
@@ -552,13 +507,30 @@ export default function App() {
     });
   }, [remoteCameraStreams]);
 
+  // AUDIO occulte toute la prévisualisation. Ne suspendre que le dessin sans
+  // destinataire, jamais les sources, le mixage, une sortie active ou DIRECT.
+  const coveredByAudio = isAudioPanelOpen && !isRecording && !isLive && !isProgramViewOpen;
+  const pauseProgram = isFrozen || coveredByAudio;
+  const readVideoFrame = useMemo(createVideoFrameReader, [cameraStream, remoteCameraStreams, mediaUrl]);
+
+  // captureStream n'émet pas d'image si rien n'est dessiné. Pendant un REC
+  // figé, réécrire un seul pixel identique suffit, sans relire les vidéos.
+  useEffect(() => {
+    if (!isFrozen || !isRecording) return;
+    const ctx = programCanvasRef.current?.getContext('2d');
+    if (!ctx) return;
+    const pixel = ctx.getImageData(0, 0, 1, 1);
+    const timer = window.setInterval(() => ctx.putImageData(pixel, 0, 0), 1000 / PROGRAM_FPS);
+    return () => window.clearInterval(timer);
+  }, [isFrozen, isRecording]);
+
   // --- CHROMA KEY · SOURCE PGM ---
   useEffect(() => {
     if (chromaAnimationRef.current !== null) {
       cancelAnimationFrame(chromaAnimationRef.current);
       chromaAnimationRef.current = null;
     }
-    if (!isChromaActive || !chromaCanvasRef.current) return;
+    if (pauseProgram || !isChromaActive || !chromaCanvasRef.current) return;
 
     const video = programChannel === 9
       ? mediaVideoRef.current
@@ -575,10 +547,16 @@ export default function App() {
 
     let cancelled = false;
     let lastProcessedAt = 0;
-    const processFrame = (timestamp: number) => {
+    const processFrame = async (timestamp: number) => {
       if (cancelled) return;
       if (timestamp - lastProcessedAt >= 33 && video.readyState >= 2 && video.videoWidth > 0) {
         lastProcessedAt = timestamp;
+        const drawable = await readVideoFrame(video);
+        if (cancelled) return;
+        if (!drawable || !video.videoWidth) {
+          chromaAnimationRef.current = requestAnimationFrame(processFrame);
+          return;
+        }
         const scale = Math.min(1, 640 / video.videoWidth);
         const width = Math.max(1, Math.round(video.videoWidth * scale));
         const height = Math.max(1, Math.round(video.videoHeight * scale));
@@ -586,7 +564,7 @@ export default function App() {
           canvas.width = width;
           canvas.height = height;
         }
-        ctx.drawImage(video, 0, 0, width, height);
+        ctx.drawImage(drawable, 0, 0, width, height);
         const frame = ctx.getImageData(0, 0, width, height);
         for (let i = 0; i < frame.data.length; i += 4) {
           const red = frame.data[i];
@@ -614,10 +592,12 @@ export default function App() {
         chromaAnimationRef.current = null;
       }
     };
-  }, [isChromaActive, programChannel, cameraStream, remoteCameraStreams, mediaUrl, chromaKeyColor, chromaThreshold]);
+  }, [isChromaActive, programChannel, readVideoFrame, pauseProgram, chromaKeyColor, chromaThreshold]);
 
   // --- MOTEUR DU CANVAS (GÈRE LE FREEZE, LE FONDU ET LE LOGO) ---
   useEffect(() => {
+    if (pauseProgram) return;
+    let cancelled = false;
     let frameId: number | null = null;
     let lastDrawAt = -Infinity;
     const canvas = programCanvasRef.current;
@@ -625,19 +605,25 @@ export default function App() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Si on est en freeze, on arrête la boucle pour figer l'image.
-    if (isFrozen) return;
+    const source = (ch: number) => ch === 9 ? mediaVideoRef.current
+      : ch === 1 ? localVideoRef.current : remoteVideoRefs.current[ch];
 
-    // Cadence fixe : évite d'exécuter une callback RAF à chaque rafraîchissement
-    // écran (60/90/120 Hz) alors que le PGM ne doit être recomposé qu'à 30 FPS.
-    const targetFrameInterval = 1000 / 30;
-    const draw = (timestamp: number) => {
-        // RAF peut tourner à 60/90/120 Hz : ne recomposer le PGM qu'une fois par intervalle de 33,3 ms.
-        if (timestamp - lastDrawAt < targetFrameInterval) {
-          frameId = requestAnimationFrame(draw);
-          return;
-        }
+    const targetFrameInterval = 1000 / PROGRAM_FPS;
+    const draw = async (timestamp: number) => {
+      if (cancelled) return;
+      // Les timestamps RAF arrondis à 33,3 ms correspondent déjà à 30 i/s.
+      if (timestamp - lastDrawAt >= targetFrameInterval - 0.5) {
         lastDrawAt = timestamp;
+        // Préparer toutes les sources avant de modifier le PGM. Aucun dessin
+        // partiel, aucune file de copies si le décodeur tarde à rendre la main.
+        const progress = tBarProgressRef.current;
+        const pipVideo = isPipActive && pipSourceChannel !== programChannel ? source(pipSourceChannel) : null;
+        const [program, preview, pip] = await Promise.all([
+          isChromaActive ? chromaCanvasRef.current : readVideoFrame(source(programChannel)),
+          progress > 0 ? readVideoFrame(source(previewChannel)) : null,
+          readVideoFrame(pipVideo)
+        ]);
+        if (cancelled) return;
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         
@@ -648,61 +634,37 @@ export default function App() {
         const offsetY = (canvas.height - zoomHeight) / 2;
         ctx.translate(-offsetX, -offsetY);
 
-        const drawSource = (ch: number, opacity: number) => {
-          ctx.globalAlpha = opacity;
-          const sourceVideo = ch === 9 ? mediaVideoRef.current : ch === 1 ? localVideoRef.current : remoteVideoRefs.current[ch];
-          if (
-            isChromaActive &&
-            ch === programChannel &&
-            chromaCanvasRef.current &&
-            chromaCanvasRef.current.width > 0
-          ) {
-            ctx.drawImage(chromaCanvasRef.current, 0, 0, canvas.width, canvas.height);
-          } else if (sourceVideo && sourceVideo.readyState >= 2) {
-            ctx.drawImage(sourceVideo, 0, 0, canvas.width, canvas.height);
-          }
-          ctx.globalAlpha = 1.0;
-        };
-
-        if (tBarProgressRef.current > 0) {
-          drawSource(programChannel, 1);
-          drawSource(previewChannel, tBarProgressRef.current);
-        } else {
-          drawSource(programChannel, 1);
+        if (program) ctx.drawImage(program, 0, 0, canvas.width, canvas.height);
+        if (preview) {
+          ctx.globalAlpha = progress;
+          ctx.drawImage(preview, 0, 0, canvas.width, canvas.height);
         }
         ctx.restore();
 
         // PIP : seconde source vidéo composée dans le programme.
-        if (isPipActive && pipSourceChannel !== programChannel) {
-          const pipVideo = pipSourceChannel === 9
-            ? mediaVideoRef.current
-            : pipSourceChannel === 1
-              ? localVideoRef.current
-              : remoteVideoRefs.current[pipSourceChannel];
-          if (pipVideo && pipVideo.readyState >= 2 && pipVideo.videoWidth > 0) {
-            const aspect = pipVideo.videoWidth / pipVideo.videoHeight;
-            let pipWidth = canvas.width * pipScale;
-            let pipHeight = pipWidth / aspect;
-            const maxHeight = canvas.height * 0.42;
-            if (pipHeight > maxHeight) {
-              pipHeight = maxHeight;
-              pipWidth = pipHeight * aspect;
-            }
-            const margin = Math.round(canvas.width * 0.025);
-            const x = pipPosition.endsWith('right') ? canvas.width - pipWidth - margin : margin;
-            const y = pipPosition.startsWith('bottom') ? canvas.height - pipHeight - margin : margin;
-            ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.65)';
-            ctx.shadowBlur = 18;
-            ctx.fillStyle = '#020617';
-            ctx.fillRect(x - 5, y - 5, pipWidth + 10, pipHeight + 10);
-            ctx.shadowBlur = 0;
-            ctx.drawImage(pipVideo, x, y, pipWidth, pipHeight);
-            ctx.strokeStyle = '#f8fafc';
-            ctx.lineWidth = 3;
-            ctx.strokeRect(x, y, pipWidth, pipHeight);
-            ctx.restore();
+        if (pip && pipVideo?.videoWidth && pipVideo.videoHeight) {
+          const aspect = pipVideo.videoWidth / pipVideo.videoHeight;
+          let pipWidth = canvas.width * pipScale;
+          let pipHeight = pipWidth / aspect;
+          const maxHeight = canvas.height * 0.42;
+          if (pipHeight > maxHeight) {
+            pipHeight = maxHeight;
+            pipWidth = pipHeight * aspect;
           }
+          const margin = Math.round(canvas.width * 0.025);
+          const x = pipPosition.endsWith('right') ? canvas.width - pipWidth - margin : margin;
+          const y = pipPosition.startsWith('bottom') ? canvas.height - pipHeight - margin : margin;
+          ctx.save();
+          ctx.shadowColor = 'rgba(0,0,0,0.65)';
+          ctx.shadowBlur = 18;
+          ctx.fillStyle = '#020617';
+          ctx.fillRect(x - 5, y - 5, pipWidth + 10, pipHeight + 10);
+          ctx.shadowBlur = 0;
+          ctx.drawImage(pip, x, y, pipWidth, pipHeight);
+          ctx.strokeStyle = '#f8fafc';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(x, y, pipWidth, pipHeight);
+          ctx.restore();
         }
 
         if (isLogoActive && customLogo) {
@@ -761,39 +723,15 @@ export default function App() {
           }
           ctx.restore();
         });
-
+      }
       frameId = requestAnimationFrame(draw);
     };
     frameId = requestAnimationFrame(draw);
     return () => {
+      cancelled = true;
       if (frameId !== null) cancelAnimationFrame(frameId);
     };
-  }, [programChannel, previewChannel, remoteCameraStreams, mediaUrl, programZoom, isLogoActive, customLogo, logoPos, isFrozen, isChromaActive, isPipActive, pipSourceChannel, pipScale, pipPosition, dskLayers]);
-
-  // --- FLUX PGM PARTAGÉ : UNE CAPTURE À 30 FPS, AVEC RÉCUPÉRATION ---
-  useEffect(() => {
-    if (!syncPgmCaptureStream()) return;
-
-    return () => {
-      // App est propriétaire du flux : seul son démontage peut arrêter les pistes partagées.
-      const ownedStream = pgmCaptureStreamRef.current;
-      pgmCaptureStreamRef.current = null;
-
-      const monitorVideo = programMonitorRef.current;
-      if (monitorVideo?.srcObject === ownedStream) {
-        monitorVideo.pause();
-        monitorVideo.srcObject = null;
-      }
-
-      const directVideo = programPreviewVideoRef.current;
-      if (directVideo?.srcObject === ownedStream) {
-        directVideo.pause();
-        directVideo.srcObject = null;
-      }
-
-      ownedStream?.getTracks().forEach((track) => track.stop());
-    };
-  }, [syncPgmCaptureStream]);
+  }, [programChannel, previewChannel, readVideoFrame, programZoom, isLogoActive, customLogo, logoPos, pauseProgram, isChromaActive, isPipActive, pipSourceChannel, pipScale, pipPosition, dskLayers]);
 
   useEffect(() => {
     const video = previewMonitorRef.current;
@@ -808,24 +746,6 @@ export default function App() {
     if (stream) void video.play().catch(() => undefined);
     else video.pause();
   }, [previewChannel, cameraStream, remoteCameraStreams]);
-
-  // --- VUE DIRECT : CONSOMME LE FLUX PGM PARTAGÉ SANS EN ÊTRE PROPRIÉTAIRE ---
-  useEffect(() => {
-    if (!isProgramViewOpen) return;
-
-    const video = programPreviewVideoRef.current;
-    const stream = syncPgmCaptureStream();
-    if (!video || !stream) {
-      recordDiagnostic('warning', 'video', 'Vue DIRECT indisponible : impossible de récupérer le flux PGM partagé');
-      return;
-    }
-
-    return () => {
-      video.pause();
-      video.srcObject = null;
-      // DIRECT détache son lecteur, mais ne possède et n'arrête jamais les pistes partagées.
-    };
-  }, [isProgramViewOpen, syncPgmCaptureStream]);
 
   // --- TRANSITIONS ---
   // CUT / fin de T-Bar : bascule immédiate PGM ↔ PVW.
@@ -932,6 +852,8 @@ export default function App() {
       return;
     }
 
+    // Android peut encore préparer le fichier après le premier appui.
+    if (recordingVideoStreamRef.current || mediaRecorderRef.current) return;
     const canvas = programCanvasRef.current;
     if (!canvas) {
       setRecordingMessage('Canvas PGM indisponible.');
@@ -960,9 +882,9 @@ export default function App() {
 
     let nativeSaveStarted = false;
     try {
-      const sharedPgmStream = syncPgmCaptureStream();
-      if (!sharedPgmStream) throw new Error('Flux PGM partagé indisponible : capture du canvas impossible.');
-      const videoTracks = sharedPgmStream.getVideoTracks().filter((track) => track.readyState === 'live');
+      const capture = canvas.captureStream(PROGRAM_FPS);
+      recordingVideoStreamRef.current = capture;
+      const videoTracks = capture.getVideoTracks().filter((track) => track.readyState === 'live');
       if (videoTracks.length === 0) throw new Error('Aucune piste vidéo PGM active.');
 
       recordDiagnostic('info', 'recording', 'Démarrage REC demandé', {
@@ -979,9 +901,7 @@ export default function App() {
         }))
       });
 
-      // REC compose un MediaStream consommateur avec les pistes partagées, sans les posséder.
       const recordingStream = new MediaStream([...videoTracks, ...audioTracks]);
-      recordingVideoStreamRef.current = recordingStream;
       const supportedMimeType = [
         'video/webm;codecs=vp9,opus',
         'video/webm;codecs=vp8,opus',
@@ -1010,7 +930,17 @@ export default function App() {
         });
       }
 
+      if (recordingVideoStreamRef.current !== capture || !capture.active) {
+        throw new Error('Capture PGM interrompue avant le démarrage REC.');
+      }
       mediaRecorderRef.current = recorder;
+      videoTracks.forEach((track) => track.addEventListener('ended', () => {
+        if (recordingVideoStreamRef.current !== capture || recorder.state === 'inactive') return;
+        // MediaRecorder ne permet pas de remplacer une piste en cours de REC.
+        // Sauver le segment reçu plutôt que de continuer avec le son seul.
+        recordDiagnostic('error', 'recording', 'Piste vidéo PGM interrompue : arrêt REC');
+        recorder.stop();
+      }, { once: true }));
       recorder.ondataavailable = (event) => {
         if (event.data.size <= 0) return;
         if (!nativeRecordingRef.current) {
@@ -1054,6 +984,7 @@ export default function App() {
       };
 
       recorder.onstop = () => {
+        releaseRecordingVideo();
         void (async () => {
           let saved = false;
           try {
@@ -1096,8 +1027,6 @@ export default function App() {
             nativeRecordingRef.current = false;
             setRecordingMessage(`Échec REC : ${message}`);
           } finally {
-            // Le flux vidéo PGM est partagé : REC libère sa référence, jamais ses pistes.
-            recordingVideoStreamRef.current = null;
             mediaRecorderRef.current = null;
             recordedChunks.current = [];
             recordingWriteQueueRef.current = Promise.resolve();
@@ -1126,8 +1055,7 @@ export default function App() {
         }
       }
       nativeRecordingRef.current = false;
-      // Ne pas arrêter les pistes du flux PGM partagé en cas d'échec du démarrage REC.
-      recordingVideoStreamRef.current = null;
+      releaseRecordingVideo();
       mediaRecorderRef.current = null;
       setIsRecording(false);
       setRecordingMessage(message);
@@ -1227,7 +1155,7 @@ export default function App() {
             {isLiveBusy ? 'LIVE…' : isLive ? 'LIVE ON' : obsStatus === 'connected' ? 'LIVE OFF' : 'LIVE · OBS'}
           </button>
           {(recordingMessage || liveMessage) && <span className="max-w-[180px] truncate text-[8px] text-slate-400" title={recordingMessage || liveMessage}>{recordingMessage || liveMessage}</span>}
-          <button onClick={() => setIsProgramViewOpen(true)} className="p-1 text-red-500"><MonitorPlay size={18} /></button>
+          <button aria-label="DIRECT" onClick={() => setIsProgramViewOpen(true)} className="p-1 text-red-500"><MonitorPlay size={18} /></button>
           <button onClick={() => setIsSystemPanelOpen(true)} className="rounded bg-sky-800 px-2 py-1 text-[9px] font-black text-white">SYSTEM</button>
           <button onClick={() => setIsSettingsOpen(true)} className="p-1 text-slate-400" title="Connexions OBS et vidéo"><Settings size={18} /></button>
         </div>
@@ -1257,7 +1185,21 @@ export default function App() {
         <main className="flex-1 bg-black p-1 flex flex-col gap-1 overflow-hidden">
           <div className="h-[34%] min-h-0 grid grid-cols-2 gap-1">
             <div className="relative min-w-0 min-h-0 bg-slate-950 border border-red-600 rounded overflow-hidden">
-              <video ref={programMonitorRef} autoPlay playsInline muted className="absolute inset-0 w-full h-full object-contain" />
+              <div className={isProgramViewOpen ? 'fixed inset-0 z-[100] flex flex-col bg-black' : 'absolute inset-0'}>
+                {isProgramViewOpen && (
+                  <div className="flex justify-between items-center p-2 bg-slate-900 border-b border-slate-800">
+                    <h2 className="text-sm font-bold text-red-500 flex items-center gap-2"><Radio className="animate-pulse" /> DIRECT</h2>
+                    <button aria-label="Fermer DIRECT" onClick={() => setIsProgramViewOpen(false)} className="text-white text-xl font-bold bg-slate-800 px-3 py-1 rounded min-w-[44px] min-h-[44px]">✕</button>
+                  </div>
+                )}
+                <div className={isProgramViewOpen ? 'flex-1 min-h-0 p-2' : 'w-full h-full'}>
+                  <canvas
+                    id="program-canvas" ref={programCanvasRef} width={1280} height={720} aria-label="Programme PGM"
+                    data-mode={isFrozen ? 'freeze' : coveredByAudio ? 'covered' : isRecording ? 'recording' : isProgramViewOpen ? 'direct' : 'monitor'}
+                    className={`block w-full h-full object-contain ${isProgramViewOpen ? 'bg-slate-900 border-2 border-slate-800 rounded-lg' : ''}`}
+                  />
+                </div>
+              </div>
               <span className="absolute top-1 left-1 bg-red-600 text-white text-[9px] font-black px-2 py-1 rounded z-10">PGM · {programChannel === 9 ? 'MEDIA' : `CAM ${programChannel}`}</span>
             </div>
             <div className="relative min-w-0 min-h-0 bg-slate-950 border border-emerald-600 rounded overflow-hidden">
@@ -1696,19 +1638,6 @@ export default function App() {
         />
       )}
 
-      {isProgramViewOpen && (
-        <div className="fixed inset-0 bg-black z-[100] flex flex-col">
-          <div className="flex justify-between items-center p-2 bg-slate-900 border-b border-slate-800">
-            <h2 className="text-sm font-bold text-red-500 flex items-center gap-2"><Radio className="animate-pulse" /> DIRECT</h2>
-            <button onClick={() => setIsProgramViewOpen(false)} className="text-white text-xl font-bold bg-slate-800 px-3 py-1 rounded min-w-[44px] min-h-[44px]">✕</button>
-          </div>
-          <div className="flex-1 flex items-center justify-center p-2 bg-black">
-            <video ref={programPreviewVideoRef} autoPlay playsInline muted className="w-full h-full object-contain bg-slate-900 border-2 border-slate-800 rounded-lg" />
-          </div>
-        </div>
-      )}
-
-      <canvas ref={programCanvasRef} width={1280} height={720} className="hidden" />
       <canvas ref={chromaCanvasRef} className="hidden" />
     </div>
   );
