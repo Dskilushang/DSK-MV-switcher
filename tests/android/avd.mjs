@@ -82,9 +82,9 @@ try {
   for (const scenario of scenarios) await run(scenario);
 } catch (error) {
   // Include enough emulator-only context to diagnose incomplete trials.
-  const detail = shell('dumpsys activity services').split('\n')
-    .filter(line => /sandboxed_process|SandboxedProcessService|com\.dskmv\.app/.test(line)).slice(0, 12);
-  const failure = { error: error.message, detail };
+  const trace = readFileSync(`${out}/logcat.txt`, 'utf8').split('\n')
+    .filter(line => /dskmv|sandboxed_process|FATAL EXCEPTION|Fatal signal/.test(line)).slice(-10);
+  const failure = { error: error.message, trace };
   log(failure);
   console.log(`::error title=Android P0::${JSON.stringify(failure).slice(0, 3000)}`);
   throw error;

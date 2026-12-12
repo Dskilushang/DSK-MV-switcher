@@ -63,12 +63,19 @@ collect() {
   adb shell dumpsys activity exit-info "$app" > "$out/exits.txt" || true
   adb shell dumpsys activity services "$app" > "$out/services.txt" || true
   adb shell run-as "$app" cat files/dsk-native-diagnostics.log > "$out/native.txt" || true
+  if [[ -s $out/exits.txt ]]; then
+    echo "::notice title=Android exit-info (latest pair)::$(head -14 "$out/exits.txt" | tr '\r\n' ' ')"
+  fi
   adb emu kill || true
 }
 trap collect EXIT
 adb logcat -v epoch -b main -b system -b events -b crash -T 1 ActivityManager:I ActivityTaskManager:I \
   am_kill:I am_crash:I am_proc_died:I am_anr:I wm_finish_activity:I lmkd:I lowmemorykiller:I AndroidRuntime:E \
   chromium:W libc:F DEBUG:E CameraService:I MediaCodec:W AudioFlinger:W AudioRecord:W '*:S' > "$out/logcat.txt" &
+# First boot on a fresh Google APIs image can terminate bound clients of
+# Play Services (see the saved DEPENDENCY_DIED trace). Let the OS settle once
+# BEFORE starting DSK. Never restart an interrupted trial or disable a service.
+sleep 120
 stage_log="$out/driver.txt"
 node tests/android/avd.mjs 2>&1 | tee "$stage_log"
 
