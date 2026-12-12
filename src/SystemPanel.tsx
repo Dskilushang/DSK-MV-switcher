@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
+import { BUILD_RUN, clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
 import { Capacitor } from '@capacitor/core';
 import { DskStreaming } from '@dsk-mv/native-streaming';
 
@@ -360,6 +360,7 @@ export default function SystemPanel(props: SystemPanelProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 p-3">
                 <div>
                   <h3 className="text-[10px] font-black tracking-widest text-amber-300">JOURNAL DE DIAGNOSTIC</h3>
+                  {BUILD_RUN && <p className="mt-1 text-[9px] text-sky-300">BUILD · {BUILD_RUN}</p>}
                   <p className="mt-1 text-[9px] text-slate-400">{diagnosticEntries.length} événement(s) conservé(s) localement · erreurs et cycle de vie inclus</p>
                 </div>
                 <div className="flex gap-2">

@@ -40,6 +40,7 @@ export type AudioEngineOptions = {
 export const DEFAULT_AUDIO_CHANNEL_COUNT = 8;
 export const MAX_AUDIO_CHANNEL_COUNT = 32;
 const METER_FFT_SIZE = 2048;
+const SILENCE: AudioMeterReading = Object.freeze({ rmsDb: -Infinity, peakDb: -Infinity });
 
 /**
  * Web Audio based mixer core.
@@ -63,6 +64,7 @@ export class AudioEngine {
   private readonly masterLeftAnalyser: AnalyserNode;
   private readonly masterRightAnalyser: AnalyserNode;
   private readonly programDestination: MediaStreamAudioDestinationNode;
+  private readonly isoDestinations = new Map<AnalyserNode, MediaStreamAudioDestinationNode>();
   private disposed = false;
   private monitorEnabled = false;
   private monitorLevel = 0.18;
@@ -132,8 +134,24 @@ export class AudioEngine {
 
   getChannelOutput(channelId: number, tapPoint: IsoTapPoint): AudioChannelOutput {
     const channel = this.getChannel(channelId);
-    const destination = tapPoint === 'pre-fader' ? channel.isoPreDestination : channel.isoPostDestination;
+    // No ISO MediaStreams until PC/OBS actually requests a tap. Keep the
+    // channel and its meters connected to PGM independently of the transport.
+    const tap = tapPoint === 'pre-fader' ? channel.preFaderAnalyser : channel.analyser;
+    let destination = this.isoDestinations.get(tap);
+    if (!destination) {
+      destination = this.context.createMediaStreamDestination();
+      tap.connect(destination);
+      this.isoDestinations.set(tap, destination);
+    }
     return { channelId, tapPoint, stream: destination.stream };
+  }
+
+  releaseIsoOutputs(): void {
+    for (const [tap, destination] of this.isoDestinations) {
+      tap.disconnect(destination);
+      destination.stream.getTracks().forEach((track) => track.stop());
+    }
+    this.isoDestinations.clear();
   }
 
   async resume(): Promise<void> {
@@ -357,8 +375,8 @@ export class AudioEngine {
       gain: channel.gain,
       pan: channel.pan,
       muted: channel.muted,
-      inputMeter: this.readMeter(channel.preFaderAnalyser),
-      meter: this.readMeter(channel.analyser)
+      inputMeter: channel.source ? this.readMeter(channel.preFaderAnalyser) : SILENCE,
+      meter: channel.source ? this.readMeter(channel.analyser) : SILENCE
     };
   }
 
@@ -377,12 +395,13 @@ export class AudioEngine {
   }
 
   getAllChannelSnapshots(): AudioChannelSnapshot[] {
-    return [...this.channels.keys()].sort((a, b) => a - b).map((id) => this.getChannelSnapshot(id));
+    return Array.from(this.channels.keys(), (id) => this.getChannelSnapshot(id));
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseIsoOutputs();
 
     for (const channel of this.channels.values()) {
       if (channel.source) {
@@ -397,8 +416,6 @@ export class AudioEngine {
       channel.channelGain.disconnect();
       channel.panner.disconnect();
       channel.analyser.disconnect();
-      channel.isoPreDestination.disconnect();
-      channel.isoPostDestination.disconnect();
     }
 
     this.masterGain.disconnect();
@@ -407,7 +424,7 @@ export class AudioEngine {
     this.masterSplitter.disconnect();
     this.masterLeftAnalyser.disconnect();
     this.masterRightAnalyser.disconnect();
-    this.programDestination.disconnect();
+    this.programDestination.stream.getTracks().forEach((track) => track.stop());
 
     if (this.ownsContext && this.context.state !== 'closed') {
       const previousState = this.context.state;
@@ -422,19 +439,15 @@ export class AudioEngine {
     const channelGain = this.context.createGain();
     const panner = this.context.createStereoPanner();
     const analyser = this.context.createAnalyser();
-    const isoPreDestination = this.context.createMediaStreamDestination();
-    const isoPostDestination = this.context.createMediaStreamDestination();
 
     preFaderAnalyser.fftSize = METER_FFT_SIZE;
     analyser.fftSize = METER_FFT_SIZE;
 
     inputGain.connect(preFaderAnalyser);
-    preFaderAnalyser.connect(isoPreDestination);
     preFaderAnalyser.connect(channelGain);
     channelGain.connect(panner);
     panner.connect(analyser);
     analyser.connect(this.masterGain);
-    analyser.connect(isoPostDestination);
 
     this.channels.set(id, {
       id,
@@ -444,8 +457,6 @@ export class AudioEngine {
       channelGain,
       panner,
       analyser,
-      isoPreDestination,
-      isoPostDestination,
       source: null,
       gain: 1,
       pan: 0,
@@ -495,8 +506,6 @@ type ChannelGraph = {
   channelGain: GainNode;
   panner: StereoPannerNode;
   analyser: AnalyserNode;
-  isoPreDestination: MediaStreamAudioDestinationNode;
-  isoPostDestination: MediaStreamAudioDestinationNode;
   source: { node: AudioNode; outputIndex: number } | null;
   gain: number;
   pan: number;

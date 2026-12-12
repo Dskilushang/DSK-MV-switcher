@@ -74,6 +74,15 @@ export class AudioLanTransport {
     }
   }
 
+  // A receiver can leave and pair again on an open socket. Only a terminal
+  // signaling failure with no viable WebRTC peer makes all ISO taps unused.
+  get terminated(): boolean {
+    return this.sessions.size > 0 && [...this.sessions.values()].every(({ socket, peer }) =>
+      socket.readyState === WebSocket.CLOSED &&
+      (peer.connectionState === 'new' || peer.connectionState === 'closed' || peer.connectionState === 'failed')
+    );
+  }
+
   async disconnect(): Promise<void> {
     this.stopped = true;
     const sessions = [...this.sessions.values()];

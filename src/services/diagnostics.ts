@@ -1,6 +1,9 @@
 import { Capacitor } from '@capacitor/core';
 import { DskStreaming, type NativeRuntimeDiagnostics } from '@dsk-mv/native-streaming';
 
+declare const __DSK_BUILD_RUN__: string | null;
+export const BUILD_RUN = typeof __DSK_BUILD_RUN__ === 'string' ? __DSK_BUILD_RUN__ : null;
+
 export type DiagnosticLevel = 'debug' | 'info' | 'warning' | 'error' | 'fatal';
 
 export type DiagnosticEntry = {
@@ -143,6 +146,7 @@ export function getAndroidProcessReport() {
 export function exportDiagnostics(nativeLog?: { nativeAndroidLog: string | null; nativeAndroidLogReadError?: string }): string {
   return JSON.stringify({
     product: 'DSK-MV',
+    buildRun: BUILD_RUN,
     exportedAt: new Date().toISOString(),
     sessionStartedAt,
     androidProcess: getAndroidProcessReport(),
@@ -207,7 +211,7 @@ export function installDiagnosticListeners(): () => void {
   window.addEventListener('offline', onOffline);
 
   recordDiagnostic('info', 'session', 'Session DSK-MV démarrée', {
-    sessionStartedAt, userAgent: navigator.userAgent, platform: navigator.platform,
+    buildRun: BUILD_RUN, sessionStartedAt, userAgent: navigator.userAgent, platform: navigator.platform,
     viewport: { width: window.innerWidth, height: window.innerHeight, pixelRatio: window.devicePixelRatio },
     online: navigator.onLine, secureContext: window.isSecureContext,
     previousSessionEntries: entries.length
@@ -218,6 +222,8 @@ export function installDiagnosticListeners(): () => void {
   let probeInFlight = false;
   const captureRuntimeSnapshot = () => {
     if (probeInFlight) return;
+    const canvas = document.querySelector<HTMLCanvasElement>('#program-canvas');
+    const programCanvas = canvas ? { width: canvas.width, height: canvas.height, mode: canvas.dataset.mode } : null;
     const mediaElements = Array.from(document.querySelectorAll('video, audio')).map((element, index) => {
       const media = element as HTMLMediaElement;
       const stream = media.srcObject instanceof MediaStream ? media.srcObject : null;
@@ -246,6 +252,7 @@ export function installDiagnosticListeners(): () => void {
       lastNativeSnapshot = native;
       recordDiagnostic('info', 'runtime-snapshot', 'Instantané des ressources WebView et Android', {
         visibilityState: document.visibilityState,
+        programCanvas,
         mediaElementCount: mediaElements.length,
         mediaElements,
         javascriptMemory: getMemorySnapshot(),

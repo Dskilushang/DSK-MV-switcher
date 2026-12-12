@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { AudioEngine, type AudioChannelSnapshot, type AudioInputDevice, type AudioMeterReading } from './audio/AudioEngine';
 import AudioNetworkPanel from './AudioNetworkPanel';
 import { recordDiagnostic } from './services/diagnostics';
@@ -44,7 +44,7 @@ function Meter({ reading }: { reading: AudioMeterReading }) {
   );
 }
 
-function VerticalMeter({ reading }: { reading: AudioMeterReading }) {
+const VerticalMeter = memo(function VerticalMeter({ reading }: { reading: AudioMeterReading }) {
   return (
     <div
       className="flex min-h-0 w-3 flex-col items-center justify-end overflow-hidden rounded border border-slate-700 bg-slate-950"
@@ -61,26 +61,31 @@ function VerticalMeter({ reading }: { reading: AudioMeterReading }) {
       />
     </div>
   );
-}
+});
 
 type RotaryKnobProps = {
-  label: string; value: number; min: number; max: number; step?: number;
+  label: string; min: number; max: number; step?: number;
   defaultValue: number; disabled?: boolean; colorClass?: string;
   formatValue: (value: number) => string; onChange: (value: number) => void;
 };
 
 /** Rotary control operated by touch, mouse drag, wheel and keyboard. */
 function RotaryKnob({
-  label, value, min, max, step = 0.01, defaultValue, disabled = false,
+  label, min, max, step = 0.01, defaultValue, disabled = false,
   colorClass = 'text-sky-400', formatValue, onChange
 }: RotaryKnobProps) {
+  const [value, setValue] = useState(defaultValue);
+  const valueRef = useRef(defaultValue);
   const dragY = useRef<number | null>(null);
   const normalized = Math.max(0, Math.min(1, (value - min) / (max - min)));
   const angle = -135 + normalized * 270;
   const adjust = (next: number) => {
     const precision = Math.max(0, (String(step).split('.')[1] || '').length);
     const bounded = Math.max(min, Math.min(max, next));
-    onChange(Number((Math.round((bounded - min) / step) * step + min).toFixed(precision)));
+    const rounded = Number((Math.round((bounded - min) / step) * step + min).toFixed(precision));
+    onChange(rounded);
+    valueRef.current = rounded;
+    setValue(rounded);
   };
 
   return (
@@ -100,23 +105,23 @@ function RotaryKnob({
           if (disabled || dragY.current === null) return;
           const delta = dragY.current - event.clientY;
           dragY.current = event.clientY;
-          if (delta !== 0) adjust(value + delta * ((max - min) / 180));
+          if (delta !== 0) adjust(valueRef.current + delta * ((max - min) / 180));
         }}
         onPointerUp={() => { dragY.current = null; }}
         onPointerCancel={() => { dragY.current = null; }}
         onWheel={(event) => {
           if (disabled) return;
           event.preventDefault();
-          adjust(value + (event.deltaY < 0 ? step : -step) * 5);
+          adjust(valueRef.current + (event.deltaY < 0 ? step : -step) * 5);
         }}
         onKeyDown={(event) => {
           if (disabled) return;
-          if (event.key === 'ArrowUp' || event.key === 'ArrowRight') { event.preventDefault(); adjust(value + step); }
-          if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') { event.preventDefault(); adjust(value - step); }
+          if (event.key === 'ArrowUp' || event.key === 'ArrowRight') { event.preventDefault(); adjust(valueRef.current + step); }
+          if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') { event.preventDefault(); adjust(valueRef.current - step); }
           if (event.key === 'Home') { event.preventDefault(); adjust(min); }
           if (event.key === 'End') { event.preventDefault(); adjust(max); }
         }}
-        onDoubleClick={() => { if (!disabled) onChange(defaultValue); }}
+        onDoubleClick={() => { if (!disabled) adjust(defaultValue); }}
         title="Glisser verticalement · molette · double-clic pour réinitialiser"
         className={`relative flex h-8 w-8 touch-none items-center justify-center rounded-full border-2 border-slate-600 bg-gradient-to-br from-slate-500 via-slate-800 to-black shadow-[inset_0_2px_5px_rgba(255,255,255,0.18),0_3px_6px_rgba(0,0,0,0.55)] outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${disabled ? 'cursor-not-allowed opacity-40' : 'cursor-ns-resize'}`}
       >
@@ -133,6 +138,27 @@ function RotaryKnob({
     </div>
   );
 }
+
+// Les potentiomètres, comme le Master, appliquent chaque valeur au moteur sans
+// relire les analyseurs. Le rafraîchissement des niveaux ne les redessine pas.
+const ChannelKnobs = memo(function ChannelKnobs({ channelId, engine }: { channelId: number; engine: AudioEngine | null }) {
+  return (
+    <div className="grid min-h-[66px] grid-cols-2 items-center gap-0.5 rounded-lg border border-slate-700/80 bg-slate-950/70 px-1 py-1">
+      <RotaryKnob
+        label="GAIN" min={0} max={2} step={0.01}
+        defaultValue={1} disabled={!engine} colorClass="text-rose-400"
+        formatValue={(value) => `${Math.round(value * 100)}%`}
+        onChange={(value) => engine?.setChannelGain(channelId, value)}
+      />
+      <RotaryKnob
+        label="PAN" min={-1} max={1} step={0.01}
+        defaultValue={0} disabled={!engine} colorClass="text-sky-400"
+        formatValue={(value) => value < -0.02 ? `L ${Math.round(Math.abs(value) * 100)}` : value > 0.02 ? `R ${Math.round(value * 100)}` : 'CENTRE'}
+        onChange={(value) => engine?.setChannelPan(channelId, value)}
+      />
+    </div>
+  );
+});
 
 // Le curseur suit chaque mouvement sans redessiner les huit tranches.
 // Seul le curseur réserve le geste tactile ; le reste du mixeur défile librement.
@@ -534,16 +560,6 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     }
   };
 
-  const updateGain = (channelId: number, value: number) => {
-    engineRef.current?.setChannelGain(channelId, value);
-    refreshMeters();
-  };
-
-  const updatePan = (channelId: number, value: number) => {
-    engineRef.current?.setChannelPan(channelId, value);
-    refreshMeters();
-  };
-
   const toggleMute = (channelId: number, muted: boolean) => {
     engineRef.current?.setChannelMuted(channelId, muted);
     refreshMeters();
@@ -577,7 +593,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   };
 
   return (
-    <div className={open ? 'fixed inset-0 z-[120] flex items-center justify-center bg-black/90 p-2' : 'hidden'}>
+    <div className={open ? 'fixed inset-0 z-[120] flex items-center justify-center bg-black p-2' : 'hidden'}>
       <section className="flex h-full max-h-full w-full max-w-[1500px] flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
         <header className="flex shrink-0 items-center justify-between border-b border-slate-700 bg-slate-950 px-3 py-2">
           <div>
@@ -747,22 +763,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
                   </button>
                 )}
 
-                <div className="grid min-h-[66px] grid-cols-2 items-center gap-0.5 rounded-lg border border-slate-700/80 bg-slate-950/70 px-1 py-1">
-                  <RotaryKnob
-                    label="GAIN" value={channel?.gain ?? 1} min={0} max={2} step={0.01}
-                    defaultValue={1} disabled={!engineReady} colorClass="text-rose-400"
-                    formatValue={(value) => `${Math.round(value * 100)}%`}
-                    onChange={(value) => updateGain(channelId, value)}
-                  />
-                  <RotaryKnob
-                    label="PAN" value={channel?.pan ?? 0} min={-1} max={1} step={0.01}
-                    defaultValue={0} disabled={!engineReady} colorClass="text-sky-400"
-                    formatValue={(value) => value < -0.02 ? `L ${Math.round(Math.abs(value) * 100)}` : value > 0.02 ? `R ${Math.round(value * 100)}` : 'CENTRE'}
-                    onChange={(value) => updatePan(channelId, value)}
-                  />
-                </div>
-
-
+                <ChannelKnobs channelId={channelId} engine={engineReady ? engineRef.current : null} />
 
                 <button
                   onClick={() => toggleMute(channelId, !(channel?.muted ?? false))}
@@ -772,7 +773,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
                   {channel?.muted ? 'MUTED' : 'MUTE'}
                 </button>
                 </div>
-                <VerticalMeter reading={channel?.meter || { rmsDb: Number.NEGATIVE_INFINITY, peakDb: Number.NEGATIVE_INFINITY }} />
+                <VerticalMeter reading={channel?.meter ?? silentMeter} />
               </article>
             );
           })}

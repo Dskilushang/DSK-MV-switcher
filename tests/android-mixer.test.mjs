@@ -1,5 +1,5 @@
 // Exercises the production bundle, not a device: Chromium supplies the camera
-// and microphones. Only the Android bridge is simulated in the export tests.
+// and microphones. The native bridge and PC signaling are simulated locally.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -45,7 +45,25 @@ function observeMixer() {
     window.captures.push(stream);
     return stream;
   };
-  window.metrics = { reads: 0, buffers: new Set(), gains: [], writes: 0 };
+  window.metrics = { reads: 0, buffers: new Set(), gains: [], writes: 0, outputs: [], programs: [], draws: 0 };
+  const connect = AudioNode.prototype.connect;
+  AudioNode.prototype.connect = function (destination, ...args) {
+    if (destination instanceof MediaStreamAudioDestinationNode) {
+      window.metrics.outputs.push({ tap: this, stream: destination.stream });
+    }
+    return connect.call(this, destination, ...args);
+  };
+  const capture = HTMLCanvasElement.prototype.captureStream;
+  HTMLCanvasElement.prototype.captureStream = function (fps) {
+    const stream = capture.call(this, fps);
+    window.metrics.programs.push({ stream, fps });
+    return stream;
+  };
+  const draw = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+    if (this.canvas.id === 'program-canvas') window.metrics.draws++;
+    return draw.apply(this, args);
+  };
   const read = AnalyserNode.prototype.getFloatTimeDomainData;
   AnalyserNode.prototype.getFloatTimeDomainData = function (samples) {
     window.metrics.reads++;
@@ -207,17 +225,223 @@ test('a lost camera can be retried; a lost input only frees its own channel whil
   assert.equal(await page.evaluate(() => window.captures.filter(s => s.active).length), 3);
 });
 
+test('two inputs: channel gain/pan do not resample meters; AUDIO covers only an unused monitor', async t => {
+  const { page, button } = await startMixer(t);
+  await button('Fermer le mixeur').click();
+  await button('MEDIA').click();
+  await page.locator('input[accept="video/*"]').setInputFiles({
+    name: 'muted.webm', mimeType: 'video/webm', buffer: Buffer.from(await page.evaluate(makeClip))
+  });
+  await button('BOUCLE OFF').click();
+  await button('LECTURE').click();
+  await button('ENVOYER MEDIA VERS PVW').click();
+  await button('AUDIO').click();
+  await page.getByLabel('Fader vertical PGM master').press('End');
+  const ch1 = page.getByRole('article').first();
+  const knob = ch1.getByRole('slider', { name: 'GAIN' });
+  const result = await ch1.evaluate(strip => {
+    const [gain, pan] = strip.querySelectorAll('[role="slider"]');
+    const key = (el, key) => el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    const m = window.metrics;
+    m.gains.length = 0;
+    const before = m.reads;
+    for (let i = 0; i < 96; i++) key(gain, 'ArrowUp');
+    key(pan, 'Home');
+    key(pan, 'End');
+    return { reads: m.reads - before, gains: m.gains, draws: m.draws, before };
+  });
+  assert.deepEqual(result.gains, [...Array.from({ length: 96 }, (_, i) => (101 + i) / 100), -1, 1]);
+  assert.equal(result.reads, 0);
+  await page.waitForFunction(n => window.metrics.reads >= n + 18, result.before);
+  assert.equal(await knob.getAttribute('aria-valuenow'), '1.96');
+  assert.equal(await page.evaluate(() => window.metrics.draws), result.draws);
+  assert.ok(await page.locator('#media-player').evaluate(v => v.muted && !v.paused && v.currentTime > 0));
+  assert.equal(await page.evaluate(() => window.metrics.programs.length), 0);
+  const mute = ch1.getByText('MUTE', { exact: true });
+  assert.equal(await mute.evaluate(element => {
+    const start = window.metrics.reads;
+    element.click();
+    return window.metrics.reads - start;
+  }), 6, 'only pre/post on two inputs plus Master L/R');
+  await button('Fermer le mixeur').click();
+  await page.waitForFunction(n => window.metrics.draws > n, result.draws);
+  await button('AUDIO').click();
+  assert.equal(await knob.getAttribute('aria-valuenow'), '1.96');
+  assert.equal(await ch1.getByRole('slider', { name: 'PAN' }).getAttribute('aria-valuenow'), '1');
+});
+
+test('PGM, FREEZE and DIRECT use the same canvas; REC alone captures and keeps rendering under AUDIO', async t => {
+  const { page, button } = await startMixer(t);
+  await page.evaluate(() => {
+    const copy = VideoFrame.prototype.copyTo;
+    const close = VideoFrame.prototype.close;
+    const m = window.metrics;
+    Object.assign(m, { copied: 0, closed: 0, pixels: new Set() });
+    VideoFrame.prototype.copyTo = function (buffer, options) {
+      m.copied++;
+      m.pixels.add(buffer);
+      return copy.call(this, buffer, options);
+    };
+    VideoFrame.prototype.close = function () { m.closed++; return close.call(this); };
+    window.pgm = document.getElementById('program-canvas');
+  });
+  await button('Fermer le mixeur').click();
+  await page.waitForFunction(() => window.metrics.copied > 8);
+  await button('FREEZE').click();
+  await page.waitForFunction(() => window.metrics.closed === window.metrics.copied);
+  const frozen = await page.evaluate(() => window.pgm.toDataURL());
+  await button('DIRECT').click();
+  assert.deepEqual(await page.evaluate(() => {
+    const c = document.getElementById('program-canvas');
+    return [c === window.pgm, c.width, c.height, c.clientWidth > innerWidth * 0.9,
+      window.metrics.programs.length, window.metrics.pixels.size];
+  }), [true, 1280, 720, true, 0, 1]);
+  await button('Fermer DIRECT').click();
+  assert.equal(await page.evaluate(() => window.pgm.toDataURL()), frozen);
+  await button('FREEZE').click();
+  await button('REC OFF').click();
+  await button('REC ●').waitFor();
+  await button('DIRECT').click();
+  await button('Fermer DIRECT').click();
+  await button('AUDIO').click();
+  const before = await page.evaluate(() => window.metrics.draws);
+  await page.waitForFunction(n => window.metrics.draws >= n + 12, before);
+  assert.deepEqual(await page.evaluate(() => window.metrics.programs.map(({ stream, fps }) => {
+    const { width, height } = stream.getVideoTracks()[0].getSettings();
+    return [stream.active, width, height, fps];
+  })), [[true, 1280, 720, 30]]);
+  await button('Fermer le mixeur').click();
+  await button('REC ●').click();
+  await button('REC OFF').waitFor();
+  const saved = await page.evaluate(() => window.journal().find(e => e.message === 'Enregistrement REC terminé'));
+  assert.ok(saved.details.blobSize > 0);
+  assert.equal(saved.details.audioTrackCount, 1);
+  assert.deepEqual(await page.evaluate(() => [window.metrics.programs[0].stream.active,
+    window.metrics.outputs[0].stream.active, window.captures.filter(s => s.active).length]), [false, true, 3]);
+});
+
+test('an unsupported frame conversion falls back once; failed REC releases video and can retry', async t => {
+  const { page, button } = await openApp(t, observeMixer);
+  await page.evaluate(() => {
+    window.metrics.attempts = 0;
+    VideoFrame.prototype.copyTo = async () => { window.metrics.attempts++; throw new Error('unsupported'); };
+    const start = MediaRecorder.prototype.start;
+    MediaRecorder.prototype.start = function () {
+      MediaRecorder.prototype.start = start;
+      throw new Error('start failed');
+    };
+  });
+  await button('Activer').click();
+  await page.waitForFunction(() => window.metrics.draws >= 8);
+  assert.equal(await page.evaluate(() => window.metrics.attempts), 1);
+  await button('REC OFF').click();
+  await page.getByText('start failed', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.metrics.programs[0].stream.active), false);
+  await button('REC OFF').click();
+  await button('REC ●').waitFor();
+  await page.waitForFunction(() => window.metrics.draws >= 25);
+  await page.evaluate(() => {
+    const track = window.metrics.programs[1].stream.getVideoTracks()[0];
+    track.stop();
+    track.dispatchEvent(new Event('ended'));
+  });
+  await button('REC OFF').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.metrics.programs.map(x => x.stream.active)), [false, false]);
+});
+
+test('Android: a pending REC cannot start twice, and a frozen PGM still supplies video', async t => {
+  const { page, button } = await openApp(t, () => {
+    window.androidBridge = {};
+    window.begins = 0;
+    window.bytes = 0;
+    const methods = ['getRuntimeDiagnostics', 'beginVideoRecording', 'appendVideoRecordingChunk', 'finishVideoRecording'];
+    window.Capacitor = {
+      PluginHeaders: [{ name: 'DskStreaming', methods: methods.map(name => ({ name, rtype: 'promise' })) }],
+      nativePromise: async (_, name, options) => {
+        if (name === 'getRuntimeDiagnostics') return {};
+        if (name === 'beginVideoRecording') {
+          window.begins++;
+          return new Promise(resolve => { window.begin = () => resolve({ started: true, filename: options.filename }); });
+        }
+        if (name === 'appendVideoRecordingChunk') window.bytes += atob(options.base64).length;
+        if (name === 'finishVideoRecording') return { saved: true, filename: 'frozen.webm', bytes: window.bytes };
+      }
+    };
+  });
+  await button('Activer').click();
+  await page.waitForFunction(() => document.getElementById('local-camera')?.readyState >= 2);
+  await button('FREEZE').click();
+  const canvas = page.locator('#program-canvas');
+  const before = await canvas.evaluate(c => c.toDataURL());
+  await button('REC OFF').dblclick();
+  assert.equal(await page.evaluate(() => window.begins), 1);
+  await page.evaluate(() => window.begin());
+  await page.waitForFunction(() => window.bytes > 0);
+  await button('REC ●').click();
+  await button('REC OFF').waitFor();
+  await page.getByText(/REC sauvegardé .*frozen.webm/).waitFor();
+  assert.equal(await canvas.evaluate(c => c.toDataURL()), before);
+});
+
+test('PC/OBS allocates only the eight selected ISO taps, then releases them without touching PGM', async t => {
+  const { page, button } = await startMixer(t);
+  await page.evaluate(() => {
+    // No receiver needed: leave signaling pending and observe real WebRTC senders.
+    window.sockets = [];
+    window.WebSocket = class {
+      static CONNECTING = 0;
+      static CLOSED = 3;
+      readyState = 0;
+      constructor() { window.sockets.push(this); }
+      close() { this.readyState = 3; this.onclose?.(); }
+    };
+    window.sent = [];
+    const add = RTCPeerConnection.prototype.addTrack;
+    RTCPeerConnection.prototype.addTrack = function (track, stream) {
+      window.sent.push(track.id);
+      return add.call(this, track, stream);
+    };
+  });
+  const live = () => page.evaluate(() => window.metrics.outputs.filter(o => o.stream.active).map(o => o.stream.id));
+  const program = await live();
+  assert.equal(program.length, 1);
+  const pc = page.locator('details').filter({ hasText: 'LIAISON PC / OBS' });
+  await pc.locator('summary').first().click();
+  await pc.getByPlaceholder('192.168.1.100').fill('dsk.invalid');
+  await pc.getByPlaceholder('Code affiché sur le PC').fill('test-pairing-code');
+  for (const tap of ['Post-fader', 'Pré-fader']) {
+    await pc.getByLabel(tap).check();
+    await pc.getByRole('button', { name: 'CONNECTER' }).click();
+    await button('ARRÊTER').waitFor();
+    assert.equal((await live()).length, 9);
+    assert.equal(await page.evaluate(() => new Set(window.sent.splice(0)).size), 9);
+    await button('ARRÊTER').click();
+    assert.deepEqual(await live(), program);
+  }
+  assert.equal(await page.evaluate(() => new Set(window.metrics.outputs.map(o => o.tap)).size), 17);
+  await pc.getByRole('button', { name: 'CONNECTER' }).click();
+  await button('ARRÊTER').waitFor();
+  await page.evaluate(() => window.sockets.slice(-9).forEach(socket => socket.close()));
+  await pc.getByText(/Transport audio interrompu/).waitFor();
+  assert.deepEqual(await live(), program);
+  await pc.getByLabel('PORT', { exact: true }).fill('0');
+  await pc.getByRole('button', { name: 'CONNECTER' }).click();
+  await pc.getByText(/Le port du Receiver/).waitFor();
+  assert.deepEqual(await live(), program);
+});
+
 const host = 'com.dskmv.app';
 const previous = { pid: 41, processName: host, reason: 'NATIVE_CRASH', status: 11, timestamp: 3000 };
-for (const scenario of ['match', 'unrelated', 'unavailable']) {
+for (const scenario of ['match', 'low memory', 'unrelated', 'unavailable']) {
   test(`Android export: ${scenario} process exit, no fake fatal event from the native journal`, async t => {
+    const exit = scenario === 'low memory' ? { ...previous, reason: 'LOW_MEMORY', reasonCode: 3, status: 0 } : previous;
     const native = {
       pid: 77, processName: host, previousPid: 41, previousObservedAt: 1000, processObservedAt: 5000,
       historicalProcessExitInfoAvailable: true, historicalProcessExitReadFailed: scenario === 'unavailable',
       historicalProcessExits: [
         { ...previous, pid: 42 }, { ...previous, processName: host + ':renderer' },
         { ...previous, timestamp: 5001 }, { ...previous, timestamp: 900 },
-        ...(scenario === 'unrelated' ? [] : [previous])
+        ...(scenario === 'unrelated' ? [] : [exit])
       ]
     };
     const { page, button } = await openApp(t, snapshot => {
@@ -241,7 +465,11 @@ for (const scenario of ['match', 'unrelated', 'unavailable']) {
     await button('EXPORTER JSON').click();
     await page.waitForFunction(() => !!window.report);
     const report = await page.evaluate(() => window.report);
-    assert.deepEqual(report.androidProcess.previousExit, scenario === 'match' ? previous : null);
+    assert.deepEqual(report.androidProcess.previousExit, ['match', 'low memory'].includes(scenario) ? exit : null);
+    if (scenario === 'low memory') await page.getByText(/PID précédent 41 · LOW_MEMORY/).waitFor();
+    const snapshot = report.entries.find(e => e.category === 'runtime-snapshot');
+    assert.deepEqual(snapshot.details.programCanvas, { width: 1280, height: 720, mode: 'monitor' });
+    assert.equal(report.buildRun, report.entries.find(e => e.category === 'session').details.buildRun);
     assert.equal(report.androidProcess.historyAvailable, scenario !== 'unavailable');
     assert.match(report.nativeAndroidLog, /\[INFO\]/);
     assert.equal(report.entries.some(e => e.level === 'fatal' || e.details?.nativeLog), false);
