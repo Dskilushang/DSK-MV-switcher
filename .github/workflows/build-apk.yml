@@ -10,62 +10,10 @@ on:
       android_p0:
         description: 'Émulateur Android 14 : mesures (matrix) OU perte WebView volontaire (renderer-control)'
         type: choice
-        options: ['off', 'matrix', 'renderer-control', 'review']
+        options: ['off', 'matrix', 'renderer-control']
         default: 'off'
 
 jobs:
-  check-captured-series:
-    # One-off read-only check on a public, synthetic emulator capture from this branch.
-    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'review'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dsk-p0-android-34
-          path: ${{ runner.temp }}/p0-capture
-          github-token: ${{ github.token }}
-          run-id: 49022546687
-      - name: Vérifier les fenêtres PID, le journal natif et le décodage du fichier REC
-        working-directory: ${{ runner.temp }}/p0-capture
-        run: |
-          python3 - <<'PY'
-          import json, datetime, re
-          from pathlib import Path
-          def lines(p): return Path(p).read_text(errors='replace').splitlines()
-          def log(name, data):
-              line = json.dumps(data, ensure_ascii=True).replace('%','%25')
-              print(f'::notice title={name}::{line[:5400]}')
-          def ts(s): return datetime.datetime.fromisoformat(s.replace('Z','+00:00')).timestamp()
-          records = [json.loads(l) for l in lines('matrix.ndjson')]
-          results = [r for r in records if 'hostPss' in r]
-          assert [r['id'] for r in results] == '1 2 3 4 5 6 7 7M 8'.split()
-          assert all(r['state']['build'] == '49022546687' for r in results)
-          android = lines('logcat.txt')
-          alerts = []
-          for r in results:
-              window = [e for e in records if e.get('id') == r['id'] and 't' in e]
-              assert [s['t'] for s in window] == list(range(0,66,5))
-              assert all(s['resumed'] and s['host']['pid']==r['host'] and [p['pid'] for p in s['renderers']]==[r['renderer']] for s in window)
-              assert max(s['host']['pssKb'] for s in window) == r['hostPss'][1]
-              assert max(s['renderers'][0]['pssKb'] for s in window) == r['rendererPss'][1]
-              for l in android:
-                  match = re.match(r'\s*(\d+\.\d+)',l)
-                  if not match or not ts(r['from'])<=float(match.group(1))<=ts(r['to']): continue
-                  if not any(p in l for p in (str(r['host']), str(r['renderer']), 'com.dskmv.app')): continue
-                  if re.search(r'am_anr|am_kill|am_crash|am_proc_died|lowmemorykiller|wm_finish_activity|Fatal signal|FATAL EXCEPTION|tombstone', l,re.I): alerts.append(l)
-              if r['id'] in ('7M','8'):
-                  log('Curve '+r['id'],[[s['t'],s['deviceTime'][11:],s['host']['pssKb'],s['renderers'][0]['pssKb'],s['memAvailableKb']] for s in window])
-          log('Window alerts', alerts)
-          native = lines('native.txt')
-          log('Native events', [s for s in native if re.search(r'\[ERROR\]|\[FATAL\]|\[WARNING\]|Memory|REC|Service LIVE|onRenderProcessGone|onStop|onDestroy',s)])
-          log('Service records', [s for s in lines('services.txt') if 'DskStreaming' in s or 'app=ProcessRecord' in s or '* ServiceRecord' in s][:25])
-          log('Last exits',lines('exits.txt')[:15])
-          log('Lifecycle', [s for s in android if ('com.dskmv.app' in s and re.search('am_kill|Force stopping|am_proc_died',s))][-24:])
-          log('FFmpeg', [s for s in lines('playback.txt') if re.search(r'Stream #|Duration:|video:|frame=',s)][-12:])
-          PY
-
   android-p0:
     if: github.event_name == 'workflow_dispatch' && (inputs.android_p0 == 'matrix' || inputs.android_p0 == 'renderer-control')
     needs: build
@@ -98,7 +46,6 @@ jobs:
           retention-days: 14
 
   build-camera-companion:
-    if: github.event_name != 'workflow_dispatch' || inputs.android_p0 != 'review'
     name: Build DSK Camera Android
     runs-on: ubuntu-latest
     defaults:
@@ -174,7 +121,6 @@ jobs:
           name: dsk-camera-android-debug
           path: camera-companion/android/app/build/outputs/apk/debug/app-debug.apk
   build:
-    if: github.event_name != 'workflow_dispatch' || inputs.android_p0 != 'review'
     runs-on: ubuntu-latest
     steps:
       - name: Récupérer le code

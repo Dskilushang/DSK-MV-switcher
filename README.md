@@ -3,6 +3,8 @@ Mélangeur vidéo
 
 ## Vérifier le mixeur et une fermeture Android
 
+**Retour à l'accueil Android (#31)** : [diagnostic P0, PID et mesures par scénario](docs/diagnostic-android-p0.md) · [protocole téléphone et collecte ADB](tests/android/README.md). Exporter le journal avant toute mise à jour. Un test sur émulateur ne valide pas le téléphone concerné.
+
 **Test local** (Node.js 20+, Chrome récent) : `npm ci` puis `npm test`. Pour utiliser un autre Chromium, renseigner `CHROME_PATH` avec le chemin de son exécutable. Les tests compilent le site, utilisent des périphériques simulés et génèrent une vidéo WebM avec son. Ils vérifient notamment le geste tactile sur le Master, les réglages GAIN/PAN, les sorties ISO, les pertes de pistes, le rendu PGM et REC. La signalisation PC et le pont Android sont simulés, pas la politique mémoire d’Android.
 
 **Essai sur l’appareil concerné** (APK `dsk-r8-apk-debug` du workflow Android) :
