@@ -8,6 +8,7 @@ import { app, hostPid, observe, shell } from './observe.mjs';
 import { configure, finish, scenarios, verify } from './scenarios.mjs';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
+assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
 assert.equal(process.env.ANDROID_SERIAL, 'emulator-5554');
 assert.equal(shell('getprop ro.kernel.qemu'), '1');
 const out = `${process.env.RUNNER_TEMP}/p0`;
@@ -17,8 +18,7 @@ const devices = await _android.devices({ omitDriverInstall: true });
 const device = devices.find(d => d.serial() === process.env.ANDROID_SERIAL);
 assert.ok(device);
 
-async function run(scenario) {
-  const { id } = scenario;
+async function launch(id) {
   console.log(`Configuring scenario ${id}`);
   // Explicit cold starts are OUTSIDE the measurements. No retry after a loss.
   log({ id, coldStart: new Date().toISOString() });
@@ -26,7 +26,12 @@ async function run(scenario) {
   const pid = hostPid();
   assert.ok(pid);
   const view = await device.webView({ socketName: `webview_devtools_remote_${pid}` }, { timeout: 30_000 });
-  const page = await view.page();
+  return { pid, page: await view.page() };
+}
+
+async function run(scenario) {
+  const { id } = scenario;
+  const { pid, page } = await launch(id);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('crash', () => errors.push('renderer crash'));
@@ -67,13 +72,70 @@ async function run(scenario) {
     gains, state, errors
   };
   log(summary);
-  console.log(`::notice title=P0 ${id} (KiB, first/max/last)::${JSON.stringify(summary)}`);
+  console.log(`::notice title=P0 ${id} (KiB first/max/last)::${JSON.stringify(summary)}`);
   assert.equal(state.build, process.env.GITHUB_RUN_ID);
   verify(scenario, state, errors, gains);
 }
 
+// Separate opt-in negative control, never mixed with spontaneous exits. The
+// last action deliberately crashes THIS disposable emulator's WebView renderer.
+async function control() {
+  const { pid, page } = await launch('control');
+  await page.locator('#program-canvas').waitFor();
+  let renderer;
+  async function check(id, resumed) {
+    await delay(2000);
+    await observe(id, 0, row => {
+      log(row);
+      console.log(`::notice title=Control ${id}::${JSON.stringify(row)}`);
+      assert.equal(row.host?.pid, pid);
+      assert.equal(row.resumed, resumed);
+      assert.equal(row.renderers.length, 1);
+      renderer ??= row.renderers[0].pid;
+      assert.equal(row.renderers[0].pid, renderer);
+    });
+  }
+  const button = name => page.getByRole('button', { name, exact: true }).first();
+  await check('initial', true);
+  await button('AUDIO').evaluate(b => b.click());
+  await button('Fermer le mixeur').evaluate(b => b.click());
+  await button('Fermer le mixeur').waitFor({ state: 'hidden' });
+  await check('panel-closed', true);
+  shell('input keyevent HOME');
+  await check('home', false);
+  // Bring back only the still-live task after the requested Home action.
+  shell(`am start -W -n ${app}/.MainActivity`);
+  await check('foreground', true);
+
+  const session = await page.context().newCDPSession(page);
+  const planned = { id: 'injected-renderer-crash', pid, renderer, at: shell('date -u +%Y-%m-%dT%H:%M:%S.%3NZ') };
+  log(planned);
+  console.log(`::notice title=Deliberate control::${JSON.stringify(planned)}`);
+  // The DevTools channel itself can close without a command response. Check
+  // the Android-side callback instead, without any restart or second attempt.
+  await Promise.race([session.send('Page.crash').catch(e => log({ devtools: e.message })), delay(5000)]);
+  await delay(5000);
+  await observe('after-injection', 0, row => {
+    log(row);
+    console.log(`::notice title=After injection::${JSON.stringify(row)}`);
+  });
+  const native = shell(`run-as ${app} cat files/dsk-native-diagnostics.log`);
+  const events = native.split('\n').filter(s => s.includes(`pid=${pid} `));
+  console.log(`::notice title=Control native::${JSON.stringify(events)}`);
+  const trace = readFileSync(`${out}/logcat.txt`, 'utf8').split('\n')
+    .filter(s => /proc_died|am_kill|wm_finish_activity|Fatal signal|am_crash|Render process/.test(s) &&
+      (s.includes(String(pid)) || s.includes(String(renderer)))).slice(-12);
+  console.log(`::notice title=Control Logcat::${JSON.stringify(trace).slice(0, 4000)}`);
+  assert.ok(events.some(s => s.includes('WebView.onRenderProcessGone didCrash=true')), 'callback not observed');
+}
+
 try {
-  for (const scenario of scenarios) await run(scenario);
+  if (process.env.P0_MODE === 'renderer-control') {
+    await control();
+  } else {
+    assert.equal(process.env.P0_MODE, 'matrix');
+    for (const scenario of scenarios) await run(scenario);
+  }
 } catch (error) {
   // Include enough emulator-only context to diagnose incomplete trials.
   const trace = readFileSync(`${out}/logcat.txt`, 'utf8').split('\n')

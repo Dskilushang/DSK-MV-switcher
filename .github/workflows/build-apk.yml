@@ -8,13 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       android_p0:
-        description: Mesurer les huit scénarios sur émulateur Android 14 (environ 15 minutes)
-        type: boolean
-        default: false
+        description: 'Émulateur Android 14 : mesures (matrix) OU perte WebView volontaire (renderer-control)'
+        type: choice
+        options: ['off', 'matrix', 'renderer-control']
+        default: 'off'
 
 jobs:
   android-p0:
-    if: github.event_name == 'workflow_dispatch' && inputs.android_p0
+    if: github.event_name == 'workflow_dispatch' && (inputs.android_p0 == 'matrix' || inputs.android_p0 == 'renderer-control')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -33,6 +34,8 @@ jobs:
           path: ${{ runner.temp }}/apk
       - run: npm ci --ignore-scripts
       - name: Observer les processus DSK et WebView sur Android 14
+        env:
+          P0_MODE: ${{ inputs.android_p0 }}
         run: bash tests/android/avd.sh
       - name: Conserver les mesures et journaux de l’émulateur
         if: always()

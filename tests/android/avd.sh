@@ -2,6 +2,7 @@
 # Opt-in on a disposable GitHub-hosted runner. Never run this on a phone.
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+[[ $P0_MODE == matrix || $P0_MODE == renderer-control ]]
 export ANDROID_SERIAL=emulator-5554
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
 export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
@@ -78,6 +79,9 @@ adb logcat -v epoch -b main -b system -b events -b crash -T 1 ActivityManager:I 
 sleep 120
 stage_log="$out/driver.txt"
 node tests/android/avd.mjs 2>&1 | tee "$stage_log"
+
+# The separately dispatched fault control never runs a production scenario.
+if [[ $P0_MODE == renderer-control ]]; then exit 0; fi
 
 # Require a decodable video AND audio in the native MediaStore output.
 stage_log="$out/playback.txt"
