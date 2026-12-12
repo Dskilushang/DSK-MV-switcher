@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { DskStreaming } from '@dsk-mv/native-streaming';
+import { DskStreaming, type NativeRuntimeDiagnostics } from '@dsk-mv/native-streaming';
 
 export type DiagnosticLevel = 'debug' | 'info' | 'warning' | 'error' | 'fatal';
 
@@ -15,7 +15,10 @@ export type DiagnosticEntry = {
 const STORAGE_KEY = 'dsk-mv-diagnostics-v1';
 const MAX_ENTRIES = 500;
 const MAX_STORAGE_CHARS = 450_000;
+const DEBUG_FLUSH_MS = 500;
 const listeners = new Set<() => void>();
+let debugTimer: number | null = null;
+let lastNativeSnapshot: NativeRuntimeDiagnostics | null = null;
 let entries: DiagnosticEntry[] = loadEntries();
 let nextId = entries.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
 let installed = false;
@@ -26,7 +29,15 @@ function loadEntries(): DiagnosticEntry[] {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(-MAX_ENTRIES) as DiagnosticEntry[] : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(-MAX_ENTRIES).filter((entry) => entry && Number.isFinite(entry.id)).map((entry) => {
+      // Older builds imported the entire mixed native log as a fatal crash.
+      if (entry.category === 'android-native' && entry.level === 'fatal' &&
+          typeof entry.details?.nativeLog === 'string' && !entry.details.nativeLog.includes('[FATAL]')) {
+        return { ...entry, level: 'info' };
+      }
+      return entry;
+    });
   } catch {
     return [];
   }
@@ -34,8 +45,8 @@ function loadEntries(): DiagnosticEntry[] {
 
 function persist(): void {
   try {
-    let serialized = JSON.stringify(entries.slice(-MAX_ENTRIES));
-    while (serialized.length > MAX_STORAGE_CHARS && entries.length > 20) {
+    let serialized = JSON.stringify(entries);
+    while (serialized.length > MAX_STORAGE_CHARS && entries.length > 1) {
       entries = entries.slice(Math.ceil(entries.length * 0.1));
       serialized = JSON.stringify(entries);
     }
@@ -45,7 +56,12 @@ function persist(): void {
   }
 }
 
-function notify(): void {
+function flush(): void {
+  if (debugTimer !== null) {
+    window.clearTimeout(debugTimer);
+    debugTimer = null;
+  }
+  persist();
   listeners.forEach((listener) => {
     try { listener(); } catch { /* A diagnostics subscriber must not affect production. */ }
   });
@@ -70,17 +86,28 @@ export function recordDiagnostic(
   message: string,
   details?: unknown
 ): void {
+  const snapshot = safeDetails(details);
   const entry: DiagnosticEntry = {
     id: nextId++,
     timestamp: new Date().toISOString(),
     level,
     category: category.slice(0, 48),
     message: message.slice(0, 500),
-    ...(safeDetails(details) ? { details: safeDetails(details) } : {})
+    ...(snapshot ? { details: snapshot } : {})
   };
-  entries = [...entries.slice(-(MAX_ENTRIES - 1)), entry];
-  persist();
-  notify();
+
+  // Only batch debug messages. Master pointer markers, lifecycle events and
+  // errors always persist immediately with the last value, even mid-gesture.
+  const last = entries[entries.length - 1];
+  if (level === 'debug' && debugTimer !== null && last?.level === 'debug' &&
+      last.category === entry.category && last.message === entry.message) {
+    entries[entries.length - 1] = entry;
+  } else {
+    entries.push(entry);
+    if (entries.length > MAX_ENTRIES) entries.shift();
+  }
+  if (level !== 'debug') flush();
+  else if (debugTimer === null) debugTimer = window.setTimeout(flush, DEBUG_FLUSH_MS);
 }
 
 export function getDiagnosticEntries(): DiagnosticEntry[] {
@@ -94,15 +121,32 @@ export function subscribeDiagnostics(listener: () => void): () => void {
 
 export function clearDiagnostics(): void {
   entries = [];
-  persist();
+  lastNativeSnapshot = null;
   recordDiagnostic('info', 'diagnostics', 'Journal effacé par l’utilisateur');
 }
 
-export function exportDiagnostics(): string {
+export function getAndroidProcessReport() {
+  const native = lastNativeSnapshot;
+  if (!native?.pid) return null;
+  const { pid, processName, processObservedAt, previousPid, previousObservedAt } = native;
+  const historyAvailable = native.historicalProcessExitInfoAvailable === true &&
+    !native.historicalProcessExitReadFailed && Array.isArray(native.historicalProcessExits);
+  // Android can also report subprocesses and reuse PIDs. Never attribute an
+  // arbitrary recent exit (or a renderer loss) to the previous host session.
+  const previousExit = historyAvailable && previousPid > 0 && previousObservedAt > 0
+    ? native.historicalProcessExits.find((exit) => exit.pid === previousPid && exit.processName === processName &&
+        exit.timestamp >= previousObservedAt && exit.timestamp <= processObservedAt)
+    : undefined;
+  return { pid, processName, processObservedAt, previousPid, previousObservedAt, historyAvailable, previousExit: previousExit ?? null };
+}
+
+export function exportDiagnostics(nativeLog?: { nativeAndroidLog: string | null; nativeAndroidLogReadError?: string }): string {
   return JSON.stringify({
     product: 'DSK-MV',
     exportedAt: new Date().toISOString(),
-    sessionStartedAt: sessionStartedAt,
+    sessionStartedAt,
+    androidProcess: getAndroidProcessReport(),
+    ...(nativeLog && { ...nativeLog, nativeAndroidLogIncluded: nativeLog.nativeAndroidLog !== null }),
     environment: {
       userAgent: navigator.userAgent,
       platform: navigator.platform,
@@ -142,12 +186,12 @@ export function installDiagnosticListeners(): () => void {
     });
   };
   const onUnhandledRejection = (event: PromiseRejectionEvent) => {
-    recordDiagnostic('fatal', 'promise', 'Promesse rejetée sans gestionnaire', safeDetails(event.reason));
+    recordDiagnostic('fatal', 'promise', 'Promesse rejetée sans gestionnaire', event.reason);
   };
   const onVisibility = () => recordDiagnostic('info', 'lifecycle',
     document.visibilityState === 'hidden' ? 'Application passée en arrière-plan' : 'Application revenue au premier plan',
     { visibilityState: document.visibilityState, audioContextStates: getAudioContextStates() });
-  const onPageHide = () => recordDiagnostic('warning', 'lifecycle', 'WebView pagehide', { persisted: true });
+  const onPageHide = (event: PageTransitionEvent) => recordDiagnostic('warning', 'lifecycle', 'WebView pagehide', { persisted: event.persisted });
   const onPageShow = (event: PageTransitionEvent) => recordDiagnostic('info', 'lifecycle', 'WebView pageshow', { restoredFromCache: event.persisted });
   const onOnline = () => recordDiagnostic('info', 'network', 'Connexion réseau rétablie');
   const onOffline = () => recordDiagnostic('warning', 'network', 'Connexion réseau perdue');
@@ -170,7 +214,10 @@ export function installDiagnosticListeners(): () => void {
   });
 
   let nativeProbeFailed = false;
+  let disposed = false;
+  let probeInFlight = false;
   const captureRuntimeSnapshot = () => {
+    if (probeInFlight) return;
     const mediaElements = Array.from(document.querySelectorAll('video, audio')).map((element, index) => {
       const media = element as HTMLMediaElement;
       const stream = media.srcObject instanceof MediaStream ? media.srcObject : null;
@@ -193,7 +240,10 @@ export function installDiagnosticListeners(): () => void {
         })) : []
       };
     });
+    probeInFlight = true;
     void DskStreaming.getRuntimeDiagnostics().then((native) => {
+      if (disposed) return;
+      lastNativeSnapshot = native;
       recordDiagnostic('info', 'runtime-snapshot', 'Instantané des ressources WebView et Android', {
         visibilityState: document.visibilityState,
         mediaElementCount: mediaElements.length,
@@ -202,11 +252,11 @@ export function installDiagnosticListeners(): () => void {
         native
       });
     }).catch((error) => {
-      if (!nativeProbeFailed) {
+      if (!disposed && !nativeProbeFailed) {
         nativeProbeFailed = true;
-        recordDiagnostic('warning', 'runtime-snapshot', 'Mesure mémoire Android indisponible', safeDetails(error));
+        recordDiagnostic('warning', 'runtime-snapshot', 'Mesure mémoire Android indisponible', error);
       }
-    });
+    }).finally(() => { probeInFlight = false; });
   };
   const runtimeTimer = Capacitor.isNativePlatform()
     ? window.setInterval(captureRuntimeSnapshot, 15_000)
@@ -224,6 +274,8 @@ export function installDiagnosticListeners(): () => void {
   }, 30_000);
 
   cleanupListeners = () => {
+    disposed = true;
+    if (debugTimer !== null) flush();
     window.removeEventListener('error', onError);
     window.removeEventListener('unhandledrejection', onUnhandledRejection);
     window.removeEventListener('rejectionhandled', onRejectionHandled);

@@ -134,6 +134,50 @@ function RotaryKnob({
   );
 }
 
+// Le curseur suit chaque mouvement sans redessiner les huit tranches.
+// Seul le curseur réserve le geste tactile ; le reste du mixeur défile librement.
+function MasterFader({ disabled, initialGain, onChange }: {
+  disabled: boolean;
+  initialGain: number;
+  onChange: (value: number) => void;
+}) {
+  const [masterGain, setMasterGain] = useState(initialGain);
+  return (
+    <label className="flex h-full flex-col items-center justify-center gap-2 text-[9px] font-bold text-slate-300">
+      <span className="text-amber-300">{Math.round(masterGain * 100)}%</span>
+      <input
+        aria-label="Fader vertical PGM master"
+        type="range"
+        min="0"
+        max="2"
+        step="0.01"
+        value={masterGain}
+        disabled={disabled}
+        onPointerDown={(event) => recordDiagnostic('info', 'audio-master-gesture', 'Début du réglage tactile Master PGM', {
+          pointerType: event.pointerType,
+          value: Number(event.currentTarget.value)
+        })}
+        onPointerUp={(event) => recordDiagnostic('info', 'audio-master-gesture', 'Fin du réglage tactile Master PGM', {
+          pointerType: event.pointerType,
+          value: Number(event.currentTarget.value)
+        })}
+        onPointerCancel={(event) => recordDiagnostic('warning', 'audio-master-gesture', 'Réglage tactile Master PGM annulé', {
+          pointerType: event.pointerType,
+          value: Number(event.currentTarget.value)
+        })}
+        onChange={(event) => {
+          const value = Number(event.currentTarget.value);
+          onChange(value);
+          setMasterGain(value);
+        }}
+        className="h-36 w-8 touch-none accent-amber-400"
+        style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
+      />
+      <span>MASTER</span>
+    </label>
+  );
+}
+
 export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, onConnectedInputsChange, onMediaAudioRouteReady }: AudioMixerPanelProps) {
   const engineRef = useRef<AudioEngine | null>(null);
   const streamsRef = useRef<Map<number, MediaStream>>(new Map());
@@ -148,7 +192,6 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   const [channels, setChannels] = useState<AudioChannelSnapshot[]>([]);
   const silentMeter: AudioMeterReading = { rmsDb: Number.NEGATIVE_INFINITY, peakDb: Number.NEGATIVE_INFINITY };
   const [masterStereoMeters, setMasterStereoMeters] = useState<{ left: AudioMeterReading; right: AudioMeterReading }>({ left: silentMeter, right: silentMeter });
-  const [masterGain, setMasterGain] = useState(1);
   const masterGainRef = useRef(1);
   const lastMixerScrollDiagnosticAtRef = useRef(0);
   const [monitorEnabled, setMonitorEnabled] = useState(false);
@@ -159,17 +202,21 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   const [error, setError] = useState('');
   const [status, setStatus] = useState('Moteur audio arrêté');
   const lastMeterDiagnosticAtRef = useRef(0);
+  const lastConnectedCountRef = useRef(0);
 
   const refreshMeters = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
     try {
       const snapshots = engine.getAllChannelSnapshots();
-      const connectedCount = engine.getConnectedChannelCount();
+      const connectedCount = snapshots.reduce((count, channel) => count + Number(channel.connected), 0);
       const masterMeters = engine.getMasterStereoMeters();
       setChannels(snapshots);
       setMasterStereoMeters(masterMeters);
-      onConnectedInputsChange?.(connectedCount);
+      if (lastConnectedCountRef.current !== connectedCount) {
+        lastConnectedCountRef.current = connectedCount;
+        onConnectedInputsChange?.(connectedCount);
+      }
 
       // Capture un instantané de bout en bout toutes les 5 s, sans journaliser
       // chaque rafraîchissement UI (120 ms).
@@ -305,8 +352,9 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     let engine: AudioEngine | null = null;
     try {
       engine = new AudioEngine({ channelCount: CHANNEL_COUNT });
-      await engine.resume();
       engineRef.current = engine;
+      await engine.resume();
+      if (engineRef.current !== engine) return;
       onProgramStreamChange?.(engine.getProgramStream());
       setChannels(engine.getAllChannelSnapshots());
       setEngineReady(true);
@@ -314,6 +362,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
       recordDiagnostic('info', 'audio', 'Moteur audio activé dans le mixeur', { state: engine.state, sampleRate: engine.sampleRate, channels: engine.channelCount });
       await refreshInputDevices();
     } catch (cause) {
+      if (engineRef.current !== engine) return;
       if (engine) await engine.dispose();
       engineRef.current = null;
       onProgramStreamChange?.(null);
@@ -324,6 +373,28 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     } finally {
       engineActivationRef.current = false;
     }
+  };
+
+  // A device can disappear while the panel is hidden. Only detach routes that
+  // still belong to this capture, including every channel of a shared USB input.
+  const trackInput = (stream: MediaStream, channelIds: number[]) => {
+    for (const id of channelIds) streamsRef.current.set(id, stream);
+    const onEnded = () => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const lost = channelIds.filter((id) => streamsRef.current.get(id) === stream);
+      if (!lost.length) return;
+      for (const id of lost) {
+        engine.disconnectInput(id);
+        streamsRef.current.delete(id);
+      }
+      stream.getTracks().forEach((track) => track.stop());
+      setMultiChannelGroup((group) => group?.stream === stream ? null : group);
+      setStatus(`Entrée interrompue · CH ${lost.join(', ')}`);
+      setError('Périphérique audio déconnecté. Vérifiez la source puis reconnectez-la.');
+      refreshMeters();
+    };
+    stream.getAudioTracks().forEach((track) => track.addEventListener('ended', onEnded, { once: true }));
   };
 
   const connectChannel = async (channelId: number) => {
@@ -356,9 +427,11 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     try {
       pendingStream = await engine.requestInputStream(deviceId);
       if (engineRef.current !== engine) throw new Error('Le moteur audio a changé pendant la capture.');
+      if (mediaChannelsRef.current.has(channelId)) throw new Error(`CH ${channelId} est désormais utilisé par MEDIA.`);
+      if (!pendingStream.active) throw new Error('Le périphérique audio a été déconnecté.');
       const previous = streamsRef.current.get(channelId);
       engine.connectInput(channelId, pendingStream);
-      streamsRef.current.set(channelId, pendingStream);
+      trackInput(pendingStream, [channelId]);
       pendingStream = null;
       previous?.getTracks().forEach((track) => track.stop());
       refreshMeters();
@@ -366,7 +439,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     } catch (cause) {
       pendingStream?.getTracks().forEach((track) => track.stop());
       setError(cause instanceof Error ? cause.message : `Connexion de CH ${channelId} impossible.`);
-      recordDiagnostic('error', 'audio-input', 'Connexion de source audio échouée', { channelId, error: cause });
+      recordDiagnostic('error', 'audio-input', 'Connexion de source audio échouée', { channelId, error: String(cause) });
     } finally {
       captureOperationRef.current = false;
       setBusyChannel(null);
@@ -403,9 +476,11 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     let stream: MediaStream | null = null;
     try {
       stream = await engine.requestInputStream(multiChannelDevice, multiChannelCount);
+      if (engineRef.current !== engine || !stream.active) throw new Error('Capture USB interrompue.');
+      if (channelIds.some((id) => mediaChannelsRef.current.has(id))) throw new Error('Une tranche est désormais utilisée par MEDIA.');
       const actualCount = engine.connectMultichannelInput(multiChannelStart, stream, multiChannelCount);
       const connectedIds = channelIds.slice(0, actualCount);
-      connectedIds.forEach((channelId) => streamsRef.current.set(channelId, stream!));
+      trackInput(stream, connectedIds);
       setMultiChannelGroup({ stream, channelIds: connectedIds });
       refreshMeters();
       setStatus(`USB multicanal connecté · CH ${multiChannelStart} à CH ${multiChannelStart + actualCount - 1} · ${actualCount} canal(aux)`);
@@ -477,7 +552,6 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   const updateMasterGain = (value: number) => {
     engineRef.current?.setMasterGain(value);
     masterGainRef.current = value;
-    setMasterGain(value);
     // The open mixer already refreshes its meters every 120 ms. Avoid a second
     // full snapshot and React update for every native range-input event.
   };
@@ -600,7 +674,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
 
         <div
           className="min-h-0 flex-1 overflow-auto overscroll-contain touch-pan-x touch-pan-y p-1.5"
-          onTouchStart={(event) => recordDiagnostic('debug', 'audio-mixer-gesture', 'Début du geste tactile dans les tranches audio', {
+          onTouchStart={(event) => recordDiagnostic('info', 'audio-mixer-gesture', 'Début du geste tactile dans les tranches audio', {
             touches: event.touches.length,
             target: (event.target as HTMLElement)?.tagName?.toLowerCase(),
             scrollLeft: event.currentTarget.scrollLeft,
@@ -722,34 +796,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
                     </div>
                   ))}
                 </div>
-                <label className="flex h-full flex-col items-center justify-center gap-2 text-[9px] font-bold text-slate-300">
-                  <span className="text-amber-300">{Math.round(masterGain * 100)}%</span>
-                  <input
-                    aria-label="Fader vertical PGM master"
-                    type="range"
-                    min="0"
-                    max="2"
-                    step="0.01"
-                    value={masterGain}
-                    disabled={!engineReady}
-                    onPointerDown={(event) => recordDiagnostic('info', 'audio-master-gesture', 'Début du réglage tactile Master PGM', {
-                      pointerType: event.pointerType,
-                      value: Number(event.currentTarget.value)
-                    })}
-                    onPointerUp={(event) => recordDiagnostic('info', 'audio-master-gesture', 'Fin du réglage tactile Master PGM', {
-                      pointerType: event.pointerType,
-                      value: masterGainRef.current
-                    })}
-                    onPointerCancel={(event) => recordDiagnostic('warning', 'audio-master-gesture', 'Réglage tactile Master PGM annulé', {
-                      pointerType: event.pointerType,
-                      value: masterGainRef.current
-                    })}
-                    onChange={(event) => updateMasterGain(Number(event.target.value))}
-                    className="h-36 w-8 accent-amber-400"
-                    style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
-                  />
-                  <span>MASTER</span>
-                </label>
+                <MasterFader disabled={!engineReady} initialGain={masterGainRef.current} onChange={updateMasterGain} />
               </div>
               <span className="text-[9px] text-slate-500">SORTIE PGM</span>
             </aside>

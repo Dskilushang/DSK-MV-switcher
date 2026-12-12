@@ -1,24 +1,28 @@
 package com.dskmv.streaming
 
-import android.content.Intent
-import android.os.Build
+import android.app.Activity
+import android.app.ActivityManager
+import android.app.Application
+import android.app.ApplicationExitInfo
 import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Debug
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
-import java.io.OutputStream
+import android.util.Base64
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebView
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
+import com.getcapacitor.WebViewListener
 import com.getcapacitor.annotation.CapacitorPlugin
-import android.os.Process
-import android.app.ActivityManager
-import android.app.ApplicationExitInfo
-import android.content.Context
-import android.os.Debug
-import android.net.Uri
-import android.util.Base64
-import kotlin.system.exitProcess
+import java.io.OutputStream
 
 @CapacitorPlugin(name = "DskStreaming")
 class DskStreamingPlugin : Plugin() {
@@ -28,22 +32,53 @@ class DskStreamingPlugin : Plugin() {
     private var videoRecordingFilename: String? = null
     private var videoRecordingBytes: Long = 0L
 
-    private var previousExceptionHandler: Thread.UncaughtExceptionHandler? = null
+    private var rendererListener: WebViewListener? = null
 
     override fun load() {
         super.load()
+        DskNativeDiagnostics.install(context)
         DskNativeDiagnostics.append(context, "INFO", "Plugin natif DSK-MV chargé")
-        previousExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            DskNativeDiagnostics.append(context, "FATAL", "Exception non interceptée sur le thread ${thread.name}", error)
-            val previous = previousExceptionHandler
-            if (previous != null) {
-                previous.uncaughtException(thread, error)
-            } else {
-                Process.killProcess(Process.myPid())
-                exitProcess(10)
+    }
+
+    override fun handleOnStart() {
+        super.handleOnStart()
+        // Capacitor 6 replaces the listener list after plugin.load(), before onStart.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rendererListener == null) {
+            val app = context.applicationContext
+            val listener = object : WebViewListener() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    DskNativeDiagnostics.append(app, "ERROR", "WebView.onRenderProcessGone " +
+                        "didCrash=${detail.didCrash()} rendererPriorityAtExit=${detail.rendererPriorityAtExit()}")
+                    // The dead WebView cannot be reused. Do not report recovery or
+                    // silently reload a production session; leave handling to the host.
+                    return false
+                }
             }
+            bridge.addWebViewListener(listener)
+            rendererListener = listener
         }
+    }
+
+    override fun handleOnResume() {
+        super.handleOnResume()
+        DskNativeDiagnostics.append(context, "INFO", "Activity.onResume")
+    }
+
+    override fun handleOnPause() {
+        DskNativeDiagnostics.append(context, "INFO", "Activity.onPause")
+        super.handleOnPause()
+    }
+
+    override fun handleOnStop() {
+        DskNativeDiagnostics.append(context, "INFO", "Activity.onStop finishing=${(context as? Activity)?.isFinishing}")
+        super.handleOnStop()
+    }
+
+    override fun handleOnDestroy() {
+        rendererListener?.let { bridge.removeWebViewListener(it) }
+        rendererListener = null
+        DskNativeDiagnostics.append(context, "INFO", "Activity.onDestroy changingConfig=${(context as? Activity)?.isChangingConfigurations}")
+        super.handleOnDestroy()
     }
 
     @PluginMethod
@@ -59,6 +94,10 @@ class DskStreamingPlugin : Plugin() {
             val runtime = Runtime.getRuntime()
             val response = JSObject()
                 .put("pid", Process.myPid())
+                .put("processName", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Application.getProcessName() else context.packageName)
+                .put("processObservedAt", DskNativeDiagnostics.observedAt)
+                .put("previousPid", DskNativeDiagnostics.previousPid)
+                .put("previousObservedAt", DskNativeDiagnostics.previousObservedAt)
                 .put("sdkInt", Build.VERSION.SDK_INT)
                 .put("processPssKb", processMemory.totalPss)
                 .put("dalvikPssKb", processMemory.dalvikPss)
@@ -91,6 +130,10 @@ class DskStreamingPlugin : Plugin() {
                             ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
                             ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
                             ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+                            ApplicationExitInfo.REASON_FREEZER -> "FREEZER"
+                            ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "PACKAGE_STATE_CHANGE"
+                            ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "PACKAGE_UPDATED"
+                            ApplicationExitInfo.REASON_UNKNOWN -> "UNKNOWN"
                             else -> "OTHER"
                         }
                         historicalExits.put(
@@ -108,6 +151,7 @@ class DskStreamingPlugin : Plugin() {
                         )
                     }
                 } catch (exitError: Exception) {
+                    response.put("historicalProcessExitReadFailed", true)
                     DskNativeDiagnostics.append(context, "WARNING", "Lecture d’ApplicationExitInfo impossible", exitError)
                 }
             }
@@ -335,8 +379,12 @@ class DskStreamingPlugin : Plugin() {
 
     @PluginMethod
     fun clearNativeCrashLog(call: PluginCall) {
-        DskNativeDiagnostics.clear(context)
-        call.resolve(JSObject().put("cleared", true))
+        try {
+            if (DskNativeDiagnostics.clear(context)) call.resolve(JSObject().put("cleared", true))
+            else call.reject("Effacement du journal natif impossible")
+        } catch (error: Exception) {
+            call.reject("Effacement du journal natif impossible", error)
+        }
     }
     @PluginMethod
     fun startBackgroundService(call: PluginCall) {
