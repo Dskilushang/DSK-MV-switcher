@@ -5,7 +5,7 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _android } from 'playwright-core';
 import { app, hostPid, observe, shell } from './observe.mjs';
-import { configure, finish, scenarios } from './scenarios.mjs';
+import { configure, finish, scenarios, verify } from './scenarios.mjs';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.ANDROID_SERIAL, 'emulator-5554');
@@ -41,7 +41,8 @@ async function run(scenario) {
   await observe(id, 65, row => {
     log(row);
     assert.equal(row.host?.pid, pid, 'host lost or replaced');
-    assert.notEqual(row.resumed, false, 'DSK no longer resumed');
+    assert.equal(row.resumed, true, 'cannot confirm resumed DSK Activity');
+    assert.ok(row.memAvailableKb > 0, 'missing MemAvailable');
     assert.equal(row.renderers.length, 1, 'expected one DSK-bound renderer');
     if (rows.length) assert.equal(row.renderers[0].pid, rows[0].renderers[0].pid, 'renderer replaced');
     for (const p of [row.host, ...row.renderers]) {
@@ -61,21 +62,14 @@ async function run(scenario) {
     host: pid, renderer: rows[0].renderers[0].pid,
     hostPss: series(r => r.host.pssKb), rendererPss: series(r => r.renderers[0].pssKb),
     hostRss: series(r => r.host.rssKb), rendererRss: series(r => r.renderers[0].rssKb),
-    available: series(r => r.memAvailableKb), gains, state, errors
+    available: series(r => r.memAvailableKb), minAvailable: Math.min(...rows.map(r => r.memAvailableKb)),
+    resumedCount: rows.filter(r => r.resumed).length, maxSampleMs: Math.max(...rows.map(r => r.sampleMs)),
+    gains, state, errors
   };
   log(summary);
   console.log(`::notice title=P0 ${id} (KiB, first/max/last)::${JSON.stringify(summary)}`);
   assert.equal(state.build, process.env.GITHUB_RUN_ID);
-  assert.equal(state.visible, 'visible');
-  assert.deepEqual([...errors, ...state.errors], []);
-  if (scenario.camera) assert.ok(state.cam?.[2] > 0);
-  if (scenario.media) assert.deepEqual(state.media, [576, 1024, true, false, true]);
-  if (scenario.audio) assert.deepEqual(state.audio?.slice(0, 2), ['running', 2]);
-  if (scenario.master) {
-    assert.ok(state.scroll > 0 && state.marks === 14);
-    assert.ok(new Set(gains).size > 1, 'Master did not move');
-  }
-  if (scenario.rec) assert.ok(state.rec?.[0] === 1 && state.rec[1] > 0, 'REC not saved');
+  verify(scenario, state, errors, gains);
 }
 
 try {

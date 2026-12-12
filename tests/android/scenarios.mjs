@@ -18,6 +18,22 @@ const button = (page, name) => page.getByRole('button', { name, exact: true }).f
 const press = (page, name) => button(page, name).evaluate(b => b.click());
 const slider = page => page.getByLabel('Fader vertical PGM master');
 
+// Before Chromium standardized CSS zoom, getBoundingClientRect could report
+// unscaled coordinates. Check the actual hit target, not just the DOM bounds.
+async function touchPoint(locator) {
+  return locator.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    for (const scale of [1, Number(getComputedStyle(element.closest('section')).zoom)]) {
+      const x = (rect.x + rect.width / 2) * scale;
+      const y = (rect.y + rect.height / 2) * scale;
+      if (element.contains(document.elementFromPoint(x, y))) {
+        return { x, y, width: rect.width * scale, height: rect.height * scale, axis: getComputedStyle(element).writingMode };
+      }
+    }
+    throw new Error('Touch target is not under the configured coordinates');
+  });
+}
+
 async function swipe(cdp, x, y, dx, dy) {
   for (let i = 0; i <= 12; i++) {
     await cdp.send('Input.dispatchTouchEvent', {
@@ -68,15 +84,25 @@ export async function configure(page, scenario, clip) {
   assert.equal(await page.locator('[aria-label^="Niveau PGM"]').count(), 2);
   if (!scenario.master) return;
   const cdp = await page.context().newCDPSession(page);
-  const strip = await page.getByRole('article').nth(3).locator('strong').boundingBox();
-  await swipe(cdp, strip.x + 10, strip.y + 5, -strip.x + 20, 0);
+  const strip = page.getByRole('article').nth(3).locator('strong');
+  await strip.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'nearest' }));
+  const from = await touchPoint(strip);
+  const scroll = () => strip.evaluate(el => el.closest('.overflow-auto').scrollLeft);
+  const initial = await scroll();
+  await swipe(cdp, from.x, from.y, 30 - from.x, 0);
   await delay(600);
+  assert.ok(await scroll() > initial, 'touch did not scroll the strips');
   const fader = slider(page);
   await fader.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' }));
-  const { x, y, width, height } = await fader.boundingBox();
+  const { x, y, width, height, axis } = await touchPoint(fader);
   return async up => {
-    await swipe(cdp, x + width / 2, y + height / 2, 0, height * (up ? -0.23 : 0.23));
-    return Number(await fader.inputValue());
+    await swipe(cdp, x, y, 0, height * (up ? -0.23 : 0.23));
+    const vertical = Number(await fader.inputValue());
+    if (axis !== 'horizontal-tb') return { vertical };
+    // Older engines can ignore writing-mode on a range. Keep the Y result
+    // and exercise real gain changes with a separate X-axis control.
+    await swipe(cdp, x, y, width * (up ? -0.9 : 0.9), 0);
+    return { vertical, horizontal: Number(await fader.inputValue()) };
   };
 }
 
@@ -100,16 +126,40 @@ export async function finish(page, scenario) {
     const media = document.querySelector('#media-player');
     const rec = byCategory('recording').at(-1)?.details;
     const meter = byCategory('audio-meter').at(-1)?.details;
+    const gestures = byCategory('audio-master-gesture');
     return {
+      viewport: [innerWidth, innerHeight, devicePixelRatio],
       build: recent[0].details.buildRun, visible: document.visibilityState,
       cam: cam && [cam.videoWidth, cam.videoHeight, cam.currentTime],
+      camFps: cam?.srcObject?.getVideoTracks()[0]?.getSettings().frameRate,
       media: media.hasAttribute('src') && [media.videoWidth, media.videoHeight, media.muted, media.paused, media.loop],
       audio: meter && [meter.contextState, meter.connectedCount, meter.sampleRate],
-      frame: byCategory('video').map(e => e.message),
-      marks: byCategory('audio-master-gesture').length,
+      lastMaster: meter?.master,
+      frame: byCategory('video').map(e => [e.details?.source, e.message, e.details?.reason]),
+      marks: gestures.length, cancelled: gestures.filter(e => e.level === 'warning').length,
       scroll: byCategory('audio-mixer-scroll').length,
       rec: rec && [rec.audioTrackCount, rec.bytes ?? rec.blobSize, rec.mimeType],
       errors: recent.filter(e => ['fatal','error'].includes(e.level)).map(e => e.message)
     };
   });
+}
+
+export function verify(scenario, state, errors, gains) {
+  assert.equal(state.visible, 'visible');
+  assert.deepEqual([...errors, ...state.errors], []);
+  if (scenario.camera) assert.ok(state.cam?.[2] > 0);
+  if (scenario.media) assert.deepEqual(state.media, [576, 1024, true, false, true]);
+  if (scenario.audio) assert.deepEqual(state.audio?.slice(0, 2), ['running', 2]);
+  if (scenario.master) {
+    assert.equal(state.cancelled, 0, 'Master gesture cancelled');
+    const controls = gains.filter(g => g.horizontal !== undefined);
+    assert.equal(state.marks, 2 * (gains.length + controls.length));
+    if (controls.length) {
+      console.warn(`::warning title=P0 ${scenario.id}::Horizontal range on this WebView. Y and X gains are reported separately; vertical behavior not validated.`);
+      assert.ok(new Set(controls.map(g => g.horizontal)).size > 1, 'Master X did not move');
+    } else {
+      assert.ok(new Set(gains.map(g => g.vertical)).size > 1, 'Master Y did not move');
+    }
+  }
+  if (scenario.rec) assert.ok(state.rec?.[0] === 1 && state.rec[1] > 0, 'REC not saved');
 }
