@@ -1,115 +1,244 @@
-name: DSK-MV Test · Livraison du fichier APK signé
-run-name: DSK-MV Test · CAM1–8 · ZIP contenant le fichier APK original
-on:
-  workflow_dispatch:
-permissions: {}
+name: Build Android APK
 
-env:
-  APK: DSK-MV-Test-5-espaces-CAM1-8.apk
-  APK_SHA256: 5070e478773ab06980aed8a6652e30e3c8bfdd3d85ac915870318ed022e47522
-  ORIGINAL: 9aa5897c5ca1b7bd4669d62d84097e069025d70c
-  ARCHIVE: DSK-MV-Test-5-espaces-CAM1-8
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      android_p0:
+        description: 'Émulateur Android 14 : mesures (matrix) OU perte WebView volontaire (renderer-control)'
+        type: choice
+        options: ['off', 'matrix', 'renderer-control']
+        default: 'off'
 
 jobs:
-  publier:
-    name: Mettre l’APK d’origine dans un ZIP, sans le recompiler ni le signer
-    if: github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+  android-p0:
+    if: github.event_name == 'workflow_dispatch' && (inputs.android_p0 == 'matrix' || inputs.android_p0 == 'renderer-control')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
-    outputs:
-      id: ${{ steps.zip.outputs.artifact-id }}
-      url: ${{ steps.zip.outputs.artifact-url }}
-      digest: ${{ steps.zip.outputs.artifact-digest }}
     steps:
-      - name: Récupérer uniquement le binaire signé et vérifier son SHA-256
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/git/blobs/$ORIGINAL" --jq .content | base64 -d > "$APK"
-          printf '%s  %s\n' "$APK_SHA256" "$APK" | sha256sum -c
-          test "$(stat -c %s "$APK")" = 3525662
-      - name: Publier un ZIP standard avec un seul fichier .apk à la racine
-        id: zip
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/checkout@v4
         with:
-          name: ${{ env.ARCHIVE }}
-          path: ${{ env.APK }}
-          archive: true
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 90
-
-  verifier:
-    name: Télécharger le ZIP publié et vérifier l’APK qu’il contient
-    needs: publier
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - name: Télécharger l’artefact par son identifiant et ouvrir son archive
-        shell: bash
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsk-r8-apk-debug
+          path: ${{ runner.temp }}/apk
+      - run: npm ci --ignore-scripts
+      - name: Observer les processus DSK et WebView sur Android 14
         env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.publier.outputs.id }}
-          ARTIFACT_URL: ${{ needs.publier.outputs.url }}
-          ZIP_SHA256: ${{ needs.publier.outputs.digest }}
+          P0_MODE: ${{ inputs.android_p0 }}
+        run: bash tests/android/avd.sh
+      - name: Conserver les mesures et journaux de l’émulateur
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-p0-android-34
+          path: ${{ runner.temp }}/p0
+          retention-days: 14
+
+  build-camera-companion:
+    name: Build DSK Camera Android
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: camera-companion
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Configurer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Installer les dépendances DSK Camera
+        run: npm ci
+
+      - name: Vérifier TypeScript et compiler DSK Camera
+        run: npm run build
+
+      - name: Générer le projet Android natif
+        run: npx cap add android
+
+      - name: Synchroniser Capacitor
+        run: npx cap sync android
+
+      - name: Déclarer et vérifier la permission caméra Android
         run: |
-          test ! -f "$APK"
-          repo="repos/$GITHUB_REPOSITORY"
-          zip="$ARCHIVE.zip"
-          gh api "$repo/actions/artifacts/$ARTIFACT_ID/zip" > "$zip"
-          printf '%s  %s\n' "${ZIP_SHA256#sha256:}" "$zip" | sha256sum -c
-          unzip -t "$zip"
-          unzip -l "$zip" | tee liste.txt
-          test "$(unzip -Z1 "$zip")" = "$APK"
-          unzip "$zip" "$APK"
-          test "$(stat -c %s "$APK")" = 3525662
-          printf '%s  %s\n' "$APK_SHA256" "$APK" | sha256sum -c
-          gh api "$repo/git/blobs/$ORIGINAL" --jq .content | base64 -d | cmp - "$APK"
-          echo "::notice title=ZIP téléchargé et ouvert · artefact $ARTIFACT_ID::$(unzip -Z1 "$zip") · 1 fichier · $(stat -c %s "$APK") octets · identique octet par octet · $(sha256sum "$APK")"
-          {
-            printf '### [Télécharger %s](%s)\n\nExtraire le ZIP **une seule fois**, puis ouvrir le fichier APK dans Android.\n\n' "$zip" "$ARTIFACT_URL"
-            echo '### Contenu du ZIP téléchargé depuis GitHub Actions'
-            echo '```text'
-            cat liste.txt
-            echo '```'
-            echo 'Comparaison octet par octet avec le fichier signé original : **identique**.'
-            echo '### SHA-256 de l’APK extrait'
-            echo '```text'
-            sha256sum "$APK"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: apksigner verify --verbose --print-certs
-        shell: bash
+          python - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          source = manifest.read_text(encoding="utf-8")
+          opening = re.search(r"<manifest\b[^>]*>", source)
+          if opening is None:
+              raise SystemExit("Balise manifest introuvable")
+          additions = []
+          if "android.permission.CAMERA" not in source:
+              additions.append('    <uses-permission android:name="android.permission.CAMERA" />')
+          if "android.hardware.camera.any" not in source:
+              additions.append('    <uses-feature android:name="android.hardware.camera.any" android:required="true" />')
+          if additions:
+              source = source[:opening.end()] + "\n" + "\n".join(additions) + source[opening.end():]
+          root = ET.fromstring(source)
+          ns = "{http://schemas.android.com/apk/res/android}"
+          permissions = [node.attrib.get(ns + "name") for node in root.findall("uses-permission")]
+          features = [node.attrib.get(ns + "name") for node in root.findall("uses-feature")]
+          if "android.permission.CAMERA" not in permissions:
+              raise SystemExit("Permission CAMERA absente du manifeste")
+          if "android.hardware.camera.any" not in features:
+              raise SystemExit("Fonction caméra absente du manifeste")
+          manifest.write_text(source, encoding="utf-8")
+          print("OK : permission CAMERA et fonctionnalité caméra déclarées.")
+          PY
+
+      - name: Compiler l’APK DSK Camera
+        working-directory: camera-companion/android
         run: |
-          export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
-          apksigner verify --verbose --print-certs "$APK" 2>&1 | tee signature.txt
-          grep -Fx 'Verifies' signature.txt
-          grep -Fx 'Signer #1 certificate SHA-256 digest: 324e2ebbf22e4ce402d391808ce29d55a5eb6481a4a40f2e830c198d3cde473e' signature.txt
-          echo "::notice title=apksigner · code 0::$(grep -v '^WARNING:' signature.txt | paste -sd ';') ; avertissements : $(grep -c '^WARNING:' signature.txt)"
-          {
-            echo '### Signature du fichier extrait'
-            echo '```text'
-            echo "apksigner verify --verbose --print-certs $APK"
-            cat signature.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: aapt dump badging
-        shell: bash
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Sauvegarder l’APK DSK Camera
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-camera-android-debug
+          path: camera-companion/android/app/build/outputs/apk/debug/app-debug.apk
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Configurer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Vérifier les types TypeScript
+        run: npx tsc --noEmit
+
+      - name: Vérifier la syntaxe du DSK Audio Receiver
+        run: node --check receiver/server.mjs
+
+      - name: Compiler l'application web (Vite)
+        run: npm run build
+
+      - name: Ajouter la plateforme Android
+        run: npx cap add android
+
+      - name: Synchroniser Capacitor
+        run: npx cap sync android
+
+      - name: Verrouiller Android en mode paysage
         run: |
-          export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
-          aapt dump badging "$APK" 2>&1 | tee badging.txt
-          grep -F "package: name='com.dskmv.app.essai' versionCode='2' versionName='1.0-test-5espaces-cam8'" badging.txt
-          echo "::notice title=aapt dump badging · code 0::$(grep -E '^(package:|application-label:|sdkVersion:|targetSdkVersion:)' badging.txt | paste -sd ';')"
-          {
-            echo '### Paquet et version du fichier extrait'
-            echo '```text'
-            echo "aapt dump badging $APK"
-            cat badging.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit(f"Manifeste Android introuvable : {manifest}")
+
+          source = manifest.read_text(encoding="utf-8")
+          manifest_opening = re.search(r"<manifest\b[^>]*>", source, re.DOTALL)
+          if manifest_opening is None:
+              raise SystemExit("Balise manifest introuvable")
+
+          required_permissions = [
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+          ]
+          missing_permissions = [
+              permission for permission in required_permissions
+              if f'android:name="{permission}"' not in source
+          ]
+          if missing_permissions:
+              permission_xml = "".join(
+                  f'\n    <uses-permission android:name="{permission}" />'
+                  for permission in missing_permissions
+              )
+              insert_at = manifest_opening.end()
+              source = source[:insert_at] + permission_xml + source[insert_at:]
+          activity_pattern = re.compile(r"<activity\b[^>]*>.*?</activity>", re.DOTALL)
+          matches = list(activity_pattern.finditer(source))
+          launchers = [
+              match for match in matches
+              if "android.intent.action.MAIN" in match.group(0)
+              and "android.intent.category.LAUNCHER" in match.group(0)
+          ]
+          if len(launchers) != 1:
+              raise SystemExit(f"Une seule Activity MAIN/LAUNCHER attendue, trouvé : {len(launchers)}")
+
+          match = launchers[0]
+          opening = re.search(r"<activity\b[^>]*>", match.group(0), re.DOTALL)
+          if opening is None:
+              raise SystemExit("Balise Activity principale introuvable")
+
+          tag = re.sub(r'\s+android:screenOrientation="[^"]*"', "", opening.group(0))
+          tag = tag[:-1] + ' android:screenOrientation="landscape">'
+          updated_activity = match.group(0)[:opening.start()] + tag + match.group(0)[opening.end():]
+          updated = source[:match.start()] + updated_activity + source[match.end():]
+
+          root = ET.fromstring(updated)
+          ns = "{http://schemas.android.com/apk/res/android}"
+          verified = []
+          for activity in root.findall("application/activity"):
+              has_main = any(
+                  item.attrib.get(ns + "name") == "android.intent.action.MAIN"
+                  for filt in activity.findall("intent-filter")
+                  for item in filt.findall("action")
+              )
+              has_launcher = any(
+                  item.attrib.get(ns + "name") == "android.intent.category.LAUNCHER"
+                  for filt in activity.findall("intent-filter")
+                  for item in filt.findall("category")
+              )
+              if has_main and has_launcher and activity.attrib.get(ns + "screenOrientation") == "landscape":
+                  verified.append(activity)
+
+          if len(verified) != 1:
+              raise SystemExit("Échec de vérification : l'Activity de lancement n'est pas en paysage")
+
+          manifest.write_text(updated, encoding="utf-8")
+          print("OK : Activity principale Android verrouillée en landscape.")
+          PY
+
+      - name: Compiler l'APK (Debug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Sauvegarder l'APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-r8-apk-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
