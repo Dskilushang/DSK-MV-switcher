@@ -86,11 +86,13 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
     times = [float(p['pts_time']) for p in meta['packets'] if p['stream_index'] == audio]
     pcm48 = pcm(path)
     check(len(pcm48) > 48000 and np.isfinite(pcm48).all(), f'{name}: PCM')
-    check(np.min(np.diff(times)) > 0, f'{name}: horodatage audio')
+    gaps = np.diff(times)
+    check(gaps.min() > 0, f'{name}: horodatage audio')
     result = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
               'seconds': round(len(pcm48) / 48000, 3), 'rms': rms(pcm48),
               'peak': db(np.abs(pcm48).max(axis=0)), 'fullScale': int(np.sum(abs(pcm48) >= 1)),
-              'maxPacketGapMs': round(max(np.diff(times)) * 1000, 2)}
+              'audioPackets': len(times), 'duplicatePts': int(np.sum(gaps == 0)),
+              'reversedPts': int(np.sum(gaps < 0)), 'maxPacketGapMs': round(gaps.max() * 1000, 2)}
     check(not result['fullScale'], f'{name}: pleine échelle')
     rec = reduce_rate(pcm48)
     if name in ['cam1', 'mix', 'stereo']:
@@ -118,6 +120,10 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
         result['sinkRms'] = rms(raw) if len(raw) else None
         if len(raw) > 48000:
             level = rms(raw[24000:-12000])
+            result['sinkCentre'] = level
+            if name == 'monitor-on':
+                result['sinkMusic'] = match(reduce_rate(raw[24000:-12000])[:, 0], strings[:, 0])
+                check(result['sinkMusic']['best'] > 0.6, 'orchestre non reconnu au retour')
             check(min(level) > -75 if name == 'monitor-on' else max(level) < -65,
                   f'{name}: écoute non confirmée ({level})')
     print(f'::notice title=PCM {name}::{json.dumps(result)}', flush=True)
@@ -126,4 +132,5 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
 report = {'mode': SESSION['mode'], 'build': SESSION['build'], 'measurements': results, 'failures': failures}
 (OUT / 'measurements.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
 if failures:
-    raise SystemExit('Contrôles non validés : ' + '; '.join(failures))
+    print('::error title=Contrôles non validés::' + '; '.join(failures), flush=True)
+    raise SystemExit(1)

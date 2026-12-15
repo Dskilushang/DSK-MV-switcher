@@ -408,7 +408,7 @@ jobs:
       - name: Vérifier les empreintes des trois enregistrements publics
         run: |
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y ffmpeg pulseaudio pulseaudio-utils
+          sudo apt-get install --no-install-recommends -y ffmpeg pulseaudio pulseaudio-utils xvfb xauth
           python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
           echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
           python3 tests/audio-p0/fixtures.py "$RUNNER_TEMP/recordings"
@@ -422,19 +422,24 @@ jobs:
           output="$RUNNER_TEMP/results/browser"
           trap 'echo "::error title=Chrome::$(tail -c 1000 "$RUNNER_TEMP/browser.log" | tr "\n" " ")"' ERR
           node tests/audio-p0/record.mjs browser "$input" "$output" 2>&1 | tee "$RUNNER_TEMP/browser.log"
-          python3 tests/audio-p0/analyse.py "$input" "$output" 2>&1 | tee -a "$RUNNER_TEMP/browser.log"
+
+      - name: Décoder et vérifier les WebM de Chrome
+        run: python3 tests/audio-p0/analyse.py "$RUNNER_TEMP/recordings" "$RUNNER_TEMP/results/browser"
 
       - name: Android 14 · micro virtuel, WebView, MediaStore et retour système isolé
+        id: emulator
         if: ${{ !cancelled() && (steps.browser.outcome == 'success' || steps.browser.outcome == 'failure') }}
         run: bash tests/audio-p0/emulator.sh
+
+      - name: Décoder les REC MediaStore et identifier le son du retour Android
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        run: python3 tests/audio-p0/analyse.py "$RUNNER_TEMP/recordings" "$RUNNER_TEMP/results/android"
 
       - name: Conserver les REC et les résultats, y compris les essais incomplets
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: DSK-MV-Mesures-Audio-P0-v04
-          path: |
-            ${{ runner.temp }}/results/
-            !${{ runner.temp }}/results/**/*.raw
+          path: ${{ runner.temp }}/results/
           if-no-files-found: warn
           retention-days: 90

@@ -13,7 +13,8 @@ assert.ok(['browser', 'emulator'].includes(mode) && inputs && out);
 const android = mode === 'emulator';
 const app = 'com.dskmv.app.audiop0v04';
 const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', timeout: 30000 }).trim();
-const log = (title, entry) => console.log(`::notice title=${title}::${JSON.stringify(entry)}`);
+const log = (title, entry) => console.log(`${title} ${JSON.stringify(entry)}`);
+const notice = (title, entry) => console.log(`::notice title=${title}::${JSON.stringify(entry)}`);
 const results = { mode, microphone: 'virtual', recordings: {}, errors: [] };
 mkdirSync(out, { recursive: true });
 
@@ -72,7 +73,35 @@ async function scenarios(p) {
   });
   assert.equal(results.build.buildCommit, process.env.GITHUB_SHA || null);
   assert.equal(results.build.buildRun, process.env.GITHUB_RUN_ID || null);
-  log('Session', results.build);
+  notice('Session', results.build);
+
+  function virtualMic() {
+    // Only on the disposable emulator and while its guest microphone is open.
+    // Never move the monitor probe, or feed the app's output into its input.
+    const pulse = (...args) => execFileSync('pactl', args, { encoding: 'utf8', timeout: 5000 });
+    const list = type => JSON.parse(pulse('--format=json', 'list', type));
+    const mic = list('sources').find(s => s.name === 'voix.monitor');
+    const sink = list('sinks').find(s => s.name === 'regie');
+    const qemu = stream => stream.properties['application.process.binary']?.startsWith('qemu-system');
+    const hostMic = adb('emu', 'avd', 'hostmicon');
+    for (const stream of list('source-outputs').filter(qemu)) {
+      const id = String(stream.index);
+      if (Number(stream.source) !== mic.index) pulse('move-source-output', id, mic.name);
+      pulse('set-source-output-mute', id, '0');
+      pulse('set-source-output-volume', id, '100%');
+    }
+    const inputs = list('source-outputs').filter(qemu);
+    const outputs = list('sink-inputs').filter(qemu);
+    const state = {
+      hostMic, mic: mic.index, returnSink: sink.index,
+      input: inputs.map(s => [s.source, s.mute, s.corked]),
+      output: outputs.map(s => [s.sink, s.mute, s.corked])
+    };
+    notice('Liaisons PulseAudio de l’émulateur', state);
+    (results.routes ??= []).push(state);
+    assert.ok(inputs.every(s => Number(s.source) === mic.index));
+    assert.ok(outputs.every(s => Number(s.sink) === sink.index));
+  }
 
   async function camera() {
     await press('Régie vidéo');
@@ -80,6 +109,7 @@ async function scenarios(p) {
     await p.waitForFunction(() => document.querySelector('#local-camera')?.currentTime > 0);
     await press('AUDIO');
     await p.getByText('CH 1 connecté', { exact: true }).waitFor();
+    if (android) virtualMic();
     await button(monitor(false)).waitFor();
     await press(monitor(false));
     await p.getByText(/Écoute locale bloquée/).waitFor();
@@ -92,7 +122,7 @@ async function scenarios(p) {
     });
     assert.ok(track.enabled && track.state === 'live');
     results.camera = track;
-    log('CH1 live · retour bloqué', track);
+    notice('CH1 live · retour bloqué', track);
   }
 
   async function load(kind) {
@@ -126,18 +156,32 @@ async function scenarios(p) {
   async function record(name, strips, gain = 1, listening = false) {
     await press('AUDIO');
     await button(monitor(listening)).waitFor();
+    if (strips.includes(8)) {
+      // Compare the same passage at each gain. In particular, the 6 s film
+      // must not have ended during the PVW/CUT and workspace changes.
+      await press('MEDIA');
+      await press('STOP');
+      await press('LECTURE');
+      await p.waitForFunction(() => {
+        const m = document.querySelector('#media-player');
+        return m.currentTime > 0.1 && !m.paused && !m.muted;
+      });
+    }
     await press('Régie vidéo'); // request a fresh diagnostic even when AUDIO is closed
     await delay(300);
     const path = resolve(out, `${name}.webm`);
     const sink = android && spawn('parec', ['--device=regie.monitor', '--rate=48000', '--channels=2',
-      '--format=s16le', '--raw', resolve(out, `${name}.raw`)]);
-    let tap;
+      '--format=s16le', '--latency-msec=40', '--raw', resolve(out, `${name}.raw`)]);
+    const clock = () => p.locator('#media-player').evaluate(m => Number(m.currentTime.toFixed(3)));
+    const mediaStart = strips.includes(8) ? await clock() : null;
+    let tap, mediaEnd;
     try {
       await press('REC OFF');
       await button('REC ●').waitFor();
       await delay(1500);
       if (!android) tap = await p.evaluate(() => window.readReturn());
       await delay(1500);
+      if (strips.includes(8)) mediaEnd = await clock();
       const download = !android && p.waitForEvent('download');
       await press('REC ●');
       await button('REC OFF').waitFor();
@@ -172,8 +216,9 @@ async function scenarios(p) {
       assert.ok(tap.sameTrack && tap.targets === 1);
       assert.equal(tap.peak > 0.00001, listening);
     }
-    results.recordings[name] = { ...data, listening, tap };
+    results.recordings[name] = { ...data, listening, tap, mediaStart, mediaEnd };
     log(`REC ${name}`, results.recordings[name]);
+    if (strips.includes(8)) assert.ok(mediaEnd > mediaStart + 1, `${name}: lecture interrompue`);
   }
 
   await camera();
@@ -218,6 +263,8 @@ async function scenarios(p) {
   await record('stereo', [1, 8], 0.5);
   assert.deepEqual(results.recordings.stereo.strips.map(s => s[1]), [-1, 1]);
   assert.deepEqual(results.errors, []);
+  notice('Tranches et Master L/R des prises', Object.fromEntries(Object.entries(results.recordings)
+    .map(([key, r]) => [key, { inputs: r.strips, leftRight: r.master, seconds: [r.mediaStart, r.mediaEnd] }])));
 }
 
 async function run() {

@@ -21,8 +21,8 @@ hw.audioInput=yes
 hw.audioOutput=yes
 AVD
 stage_log="$out/emulator.txt"
-emulator "${avd_options[@]}" -avd dskP0 -port 5554 -no-snapshot -no-window -no-boot-anim -accel on \
-  -memory 2048 -cores 2 -gpu swiftshader_indirect -camera-back emulated -camera-front none > "$stage_log" 2>&1 &
+"${emulator_cmd[@]}" -avd dskP0 -port 5554 -no-snapshot -no-boot-anim -accel on \
+  -gpu swiftshader_indirect -camera-back emulated -camera-front none > "$stage_log" 2>&1 &
 trap 'adb emu kill || true' EXIT
 timeout 240s bash -c 'adb wait-for-device; until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
 [[ $(adb shell getprop ro.kernel.qemu) == 1 ]]

@@ -29,7 +29,7 @@ fi
 "$ffmpeg" -nostdin -v error -f lavfi -i 'testsrc2=size=576x1024:rate=30' -f lavfi -i 'sine=frequency=440' \
   -t 6 -c:v libvpx -deadline realtime -cpu-used 8 -threads 2 -b:v 650k -c:a libopus -b:a 32k "$RUNNER_TEMP/portrait.webm"
 
-avd_options=()
+emulator_cmd=(emulator -no-window -memory 2048 -cores 2)
 source tests/android/boot-avd.sh
 adb install -g "$RUNNER_TEMP/apk/app-debug.apk"
 app=com.dskmv.app

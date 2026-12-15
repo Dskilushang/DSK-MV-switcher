@@ -20,20 +20,36 @@ trap 'failure "$LINENO"' ERR
 # headphone return goes only to regie.monitor. Neither can feed back into the other.
 cat > "$out/virtual.pa" <<'PULSE'
 load-module module-native-protocol-unix
-load-module module-null-sink sink_name=voix rate=48000 channels=1 channel_map=mono
+load-module module-null-sink sink_name=voix rate=48000 channels=2
 load-module module-null-sink sink_name=regie rate=48000 channels=2
-load-module module-remap-source master=voix.monitor source_name=cam1
 set-default-sink regie
-set-default-source cam1
+set-default-source voix.monitor
 PULSE
 pulseaudio -nF "$out/virtual.pa" --daemonize=yes --exit-idle-time=-1 --log-target="file:$stage_log"
-test "$(pactl get-default-source)" = cam1
+test "$(pactl get-default-source)" = voix.monitor
 test "$(pactl get-default-sink)" = regie
 pactl list short sources
-export QEMU_AUDIO_DRV=pa PULSE_SOURCE=cam1 PULSE_SINK=regie
-avd_options=(-allow-host-audio)
+# The headless QEMU binary used by -no-window can start without a Pulse
+# client, silently exposing a live but near-empty guest AudioRecord track.
+# Run the windowed binary on a disposable virtual display instead. Keep the
+# process-pressure matrix on the original, smaller headless configuration.
+export QEMU_AUDIO_DRV=pa PULSE_SOURCE=voix.monitor PULSE_SINK=regie
+export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+export QEMU_PA_SERVER="$PULSE_SERVER" QEMU_PA_SOURCE="$PULSE_SOURCE" QEMU_PA_SINK="$PULSE_SINK"
+pactl set-source-mute voix.monitor 0
+pactl set-source-volume voix.monitor 100%
+pactl set-sink-mute regie 0
+emulator_cmd=(xvfb-run -a -s '-screen 0 1920x1200x24' emulator -allow-host-audio -debug audio -memory 4096 -cores 4)
 source tests/android/boot-avd.sh
 adb install -g "$TRIAL_APK"
+installed=$(adb shell pm path com.dskmv.app.audiop0v04 | tr -d '\r')
+[[ "$installed" == package:/data/app/*/base.apk ]]
+adb pull "${installed#package:}" "$out/installed.apk"
+cmp "$TRIAL_APK" "$out/installed.apk"
+echo "::notice title=APK relu sur Android 14::$(sha256sum "$out/installed.apk" | cut -d' ' -f1)"
+# Include only sound setup information from the emulator, not its full log.
+grep -Ei 'audio driver|PA context|pulse|audio backend' "$stage_log" | tail -15 > "$results/backend.txt" || true
+cat "$results/backend.txt"
 adb shell dumpsys webviewupdate > "$out/view.txt"
 echo "::notice title=Installation Android 14::$(grep 'Current WebView package' "$out/view.txt"); $(adb shell pm path com.dskmv.app.audiop0v04)"
 # As for the process matrix, let Play Services finish the first boot.
@@ -46,4 +62,3 @@ feed=$!
 trap 'kill "$feed" 2>/dev/null || true; adb emu kill || true; pulseaudio --kill || true' EXIT
 stage_log="$out/measure.log"
 node tests/audio-p0/record.mjs emulator "$inputs" "$results" 2>&1 | tee "$stage_log"
-python3 tests/audio-p0/analyse.py "$inputs" "$results" 2>&1 | tee -a "$stage_log"
