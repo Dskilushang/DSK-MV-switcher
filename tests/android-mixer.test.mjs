@@ -868,7 +868,11 @@ for (const scenario of ['match', 'low memory', 'unrelated', 'unavailable']) {
     if (scenario === 'low memory') await page.getByText(/PID précédent 41 · LOW_MEMORY/).waitFor();
     const snapshot = report.entries.find(e => e.category === 'runtime-snapshot');
     assert.deepEqual(snapshot.details.programCanvas, { width: 1280, height: 720, mode: 'monitor' });
-    assert.equal(report.buildRun, report.entries.find(e => e.category === 'session').details.buildRun);
+    const session = report.entries.find(e => e.category === 'session').details;
+    assert.equal(report.buildRun, session.buildRun);
+    assert.equal(report.buildCommit, process.env.GITHUB_SHA || null);
+    assert.equal(report.buildCommit, session.buildCommit);
+    if (report.buildCommit) await page.getByText(`COMMIT · ${report.buildCommit.slice(0, 12)}`, { exact: true }).waitFor();
     assert.equal(report.androidProcess.historyAvailable, scenario !== 'unavailable');
     assert.match(report.nativeAndroidLog, /\[INFO\]/);
     assert.equal(report.entries.some(e => e.level === 'fatal' || e.details?.nativeLog), false);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BUILD_RUN, clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
+import { BUILD_COMMIT, BUILD_RUN, clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
 import { Capacitor } from '@capacitor/core';
 import { DskStreaming } from '@dsk-mv/native-streaming';
 
@@ -351,6 +351,7 @@ export default function SystemPanel(props: SystemPanelProps) {
                 <div>
                   <h3 className="text-[10px] font-black tracking-widest text-amber-300">JOURNAL DE DIAGNOSTIC</h3>
                   {BUILD_RUN && <p className="mt-1 text-[9px] text-sky-300">BUILD · {BUILD_RUN}</p>}
+                  {BUILD_COMMIT && <p className="text-[9px] text-sky-300" title={BUILD_COMMIT}>COMMIT · {BUILD_COMMIT.slice(0, 12)}</p>}
                   <p className="mt-1 text-[9px] text-slate-400">{diagnosticEntries.length} événement(s) conservé(s) localement · erreurs et cycle de vie inclus</p>
                 </div>
                 <div className="flex gap-2">

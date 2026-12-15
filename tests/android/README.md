@@ -2,6 +2,8 @@
 
 [Diagnostic P0 et mesures](../../docs/diagnostic-android-p0.md) · [Incident #31](https://github.com/Dskilushang/DSK-MV-switcher/issues/31)
 
+> **Audio P0 v04 :** utiliser le [protocole et le paquet isolé](../../docs/audio-p0.md). La procédure historique ci-dessous documente la version de `main` analysée pour #31 ; ses noms de paquet et ses hypothèses de routage ne valent pas pour la v04.
+
 ## Sur le téléphone concerné — prioritaire
 
 1. **Avant une mise à jour**, exporter le journal existant. Ne pas effacer les données, le journal ou Logcat. Noter le modèle, la RAM, Android, le fournisseur et la version de WebView, l’heure avec fuseau et le numéro **SYSTEM → JOURNAL LOGS → BUILD**. Ne pas mélanger deux builds. Pour le `main` analysé, vérifier **`48925856704`** ([APK Switcher dans les artefacts de ce run](https://github.com/Dskilushang/DSK-MV-switcher/actions/runs/48925856704)). Si Android refuse une mise à jour par différence de signature debug, ne pas désinstaller au prix de la perte des traces.
@@ -72,11 +74,14 @@ kill "$logcat_pid"
 
 ## Sur l'émulateur uniquement
 
-**Actions → Build Android APK → Run workflow → `android_p0`** sur une référence contenant ce protocole. L'APK debug est compilé dans le même run. Trois modes exclusifs :
+**Actions → Build Android APK → Run workflow → `android_p0`** sur une référence contenant ce protocole. L'APK debug est compilé dans le même run. Quatre modes exclusifs :
 
 - `off` (par défaut) : compilation habituelle, pas d'émulateur. Identique pour les push et pull requests.
+- `audio-p0` : APK isolé, attestation et [banc avec enregistrements publics](../audio-p0/SOURCES.md). Aucun téléphone physique n’est piloté.
 - `matrix` : huit scénarios et le témoin 7M, environ 18 min avec la compilation. Si le formulaire de la branche par défaut ne montre pas encore cette option : `gh workflow run build-apk.yml --ref NOM_DE_LA_BRANCHE -f android_p0=matrix` en indiquant la branche de diagnostic.
 - `renderer-control` : **témoin volontaire, jamais les mesures de la série**. Sur un autre émulateur jetable, le pilote ouvre puis ferme AUDIO, demande l'accueil Android, vérifie les deux PID, remet la tâche vivante au premier plan et provoque **une seule** perte du rendu via DevTools (`Page.crash`). Il vérifie le journal `WebView.onRenderProcessGone didCrash=true` de l'hôte sans rouvrir l'application. Ce mode sert à reconnaître la signature d'un crash provoqué, pas à tester la pression mémoire. Ne jamais compter le marqueur `injected-renderer-crash` comme un incident spontané.
+
+Dans la matrice de cette révision, CH1 est automatique avec CAM 1. Sur l’AVD, on utilise un seul micro virtuel, jamais son alias haut-parleur comme deuxième micro. Sur Linux on conserve un deuxième périphérique simulé distinct. MEDIA est explicitement déconnecté après LECTURE pour garder le témoin vidéo muet. Dans les cas 7, 7M et 8 la commande d’écoute doit désormais être refusée avec un micro actif. Les résultats ne sont donc pas directement comparables aux mesures historiques. Le mode `audio-p0` teste séparément le retour ON avec MEDIA seul.
 
 L'artefact `dsk-p0-android-34` conserve 14 jours les mesures (`matrix.ndjson`), les sorties, le journal natif, les services et Logcat de l'émulateur. Les résumés par scénario donnent **première / maximum échantillonné / dernière**, en KiB. Dans la série automatisée le geste précède la mesure ; vérifier les intervalles réels via `deviceTime`, pas seulement l’échéance prévue `t`. Les tests du parseur seul se lancent avec `node --test tests/android/observe.test.mjs`.
 
