@@ -539,7 +539,14 @@ export default function App() {
       setCameraStatus('active');
       // Autorisations successives dans la WebView : un refus du micro ne doit
       // ni annuler la vidéo ni envoyer le son dans le lecteur de prévisualisation.
-      mixerRef.current?.connectCameraMic(signal);
+      await mixerRef.current?.connectCameraMic(signal);
+      try {
+        // Re-apply the service types after the microphone permission prompt:
+        // the camera type can start first, microphone is added only if granted.
+        await syncAndroidBackgroundService({ cameraActive: true });
+      } catch (error) {
+        recordDiagnostic('warning', 'background', 'Type microphone non activé dans le service Android', error);
+      }
     } catch (err) {
       if (signal.aborted) return;
       releaseCamera();
