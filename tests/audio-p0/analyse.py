@@ -92,7 +92,8 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
               'seconds': round(len(pcm48) / 48000, 3), 'rms': rms(pcm48),
               'peak': db(np.abs(pcm48).max(axis=0)), 'fullScale': int(np.sum(abs(pcm48) >= 1)),
               'audioPackets': len(times), 'duplicatePts': int(np.sum(gaps == 0)),
-              'reversedPts': int(np.sum(gaps < 0)), 'maxPacketGapMs': round(gaps.max() * 1000, 2)}
+              'reversedPts': int(np.sum(gaps < 0)), 'minPacketGapMs': round(gaps.min() * 1000, 2),
+              'maxPacketGapMs': round(gaps.max() * 1000, 2)}
     check(not result['fullScale'], f'{name}: pleine échelle')
     rec = reduce_rate(pcm48)
     if name in ['cam1', 'mix', 'stereo']:
@@ -114,6 +115,12 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
             gain = -6.02 if name == 'master50' else 0
             check(all(m['gainDb'] is not None and abs(m['gainDb'] - gain) < 1 for m in matches), f'{name}: gain')
     if SESSION['mode'] == 'emulator':
+        # Read the original MediaRecorder counters independently of the final
+        # FFprobe check above. Neither a correction nor its absence implies success.
+        clock = SESSION['recordings'][name].get('opusClock') or {}
+        result['opusClock'] = clock
+        check(clock.get('bypass') is False and clock.get('packets') == len(times), f'{name}: inventaire Opus')
+        check(0 <= clock.get('maxShiftMs', -1) <= 30, f'{name}: décalage Opus absent ou excessif')
         # A separate PulseAudio null sink, never the one feeding the microphone.
         raw = np.fromfile(OUT / f'{name}.raw', dtype='<i2').reshape(-1, 2) / 32768.
         check(len(raw) > 48000, f'{name}: retour système non mesuré')

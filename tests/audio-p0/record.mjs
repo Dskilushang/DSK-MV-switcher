@@ -99,8 +99,8 @@ async function scenarios(p) {
     };
     notice('Liaisons PulseAudio de l’émulateur', state);
     (results.routes ??= []).push(state);
-    assert.ok(inputs.every(s => Number(s.source) === mic.index));
-    assert.ok(outputs.every(s => Number(s.sink) === sink.index));
+    assert.ok(inputs.length && inputs.every(s => Number(s.source) === mic.index && !s.mute && !s.corked));
+    assert.ok(outputs.length && outputs.every(s => Number(s.sink) === sink.index && !s.mute && !s.corked));
   }
 
   async function camera() {
@@ -199,7 +199,7 @@ async function scenarios(p) {
         count: start.connectedAudioInputs, audio: start.selectedAudioTrackCount, tracks: saved.audioTrackCount,
         signalAtStart: start.masterSignalAtStart, master: [meters.master.left.rmsDb, meters.master.right.rmsDb],
         gain: meters.masterGain, strips: meters.channels.map(c => [c.id, c.pan, c.input.rmsDb, c.postFader.rmsDb, c.gain]),
-        bytes: saved.bytes ?? saved.blobSize, file: saved.filename, saved: saved.saved,
+        bytes: saved.bytes ?? saved.blobSize, file: saved.filename, saved: saved.saved, opusClock: saved.opusClock,
         linkedLimiter: Boolean(last('Limiteur stéréo lié actif'))
       };
     }, android);
@@ -246,16 +246,23 @@ async function scenarios(p) {
   await press(monitor(false));
   await button(monitor(true)).waitFor();
   await camera(); // must cut the already enabled local return
-  const backing = p.getByRole('article').last().getByRole('slider', { name: 'GAIN' });
-  // Leave room for the spoken voice without changing the microphone level.
-  await backing.evaluate(knob => {
-    for (let i = 0; i < 50; i++) knob.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-  });
-  assert.equal(await backing.getAttribute('aria-valuenow'), '0.5');
+  // Balance the recordings with the real strip controls. The QEMU input was
+  // ~6 dB hotter than the browser for the same reference in run 49445700616.
+  const trims = android ? [1, 8] : [8];
+  const trim = id => p.getByRole('article').nth(id - 1).getByRole('slider', { name: 'GAIN' });
+  for (const id of trims) {
+    await trim(id).evaluate(knob => {
+      for (let i = 0; i < 50; i++) knob.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    assert.equal(await trim(id).getAttribute('aria-valuenow'), '0.5');
+  }
   await record('mix', [1, 8]);
+  assert.deepEqual(results.recordings.mix.strips.map(s => s[4]), [android ? 0.5 : 1, 0.5]);
   await press('AUDIO');
-  await backing.dispatchEvent('dblclick');
-  assert.equal(await backing.getAttribute('aria-valuenow'), '1');
+  for (const id of trims) {
+    await trim(id).dispatchEvent('dblclick');
+    assert.equal(await trim(id).getAttribute('aria-valuenow'), '1');
+  }
   for (const [id, key] of [[1, 'Home'], [8, 'End']]) {
     await p.getByRole('article').nth(id - 1).getByRole('slider', { name: 'PAN' }).dispatchEvent('keydown', { key });
   }

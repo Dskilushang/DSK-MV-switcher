@@ -168,6 +168,9 @@ jobs:
       - name: Vérifier les types TypeScript
         run: npx tsc --noEmit
 
+      - name: Vérifier l’horodatage Opus et la conservation des blocs WebM
+        run: node --test tests/audio-p0/opus-clock.test.mjs
+
       - name: Vérifier la syntaxe du DSK Audio Receiver
         run: node --check receiver/server.mjs
 
