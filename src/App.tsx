@@ -10,6 +10,7 @@ import TBar from './TBar';
 import DskPanel, { type DskLayer } from './DskPanel';
 import AudioMixerPanel, { type AudioMixerHandle } from './AudioMixerPanel';
 import SystemPanel from './SystemPanel';
+import { WebmOpusClock } from './audio/WebmOpusClock';
 import { createVideoFrameReader } from './video/videoFrames';
 import { CameraLanReceiver, type CameraReceiverStatus } from './video/CameraLanReceiver';
 import { connectObs, disconnectObs, getSceneList, getObsStreamActive, registerCallbacks, setProgramScene, startObsStream, stopObsStream, type ObsStatus } from './services/obsService';
@@ -990,23 +991,26 @@ export default function App() {
         recordDiagnostic('error', 'recording', 'Piste vidéo PGM interrompue : arrêt REC');
         recorder.stop();
       }, { once: true }));
+      const clock = isAndroidNative ? new WebmOpusClock() : null;
+      const appendAndroid = async (bytes: Uint8Array) => {
+        if (!bytes.length) return;
+        let binary = '';
+        const segmentSize = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += segmentSize) {
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + segmentSize));
+        }
+        await DskStreaming.appendVideoRecordingChunk({ base64: btoa(binary) });
+      };
       recorder.ondataavailable = (event) => {
         if (event.data.size <= 0) return;
-        if (!nativeRecordingRef.current) {
+        if (!clock) {
           recordedChunks.current.push(event.data);
           return;
         }
 
         // Transfert par petits blocs : ne jamais convertir le Blob complet en base64.
         recordingWriteQueueRef.current = recordingWriteQueueRef.current.then(async () => {
-          const buffer = await event.data.arrayBuffer();
-          const bytes = new Uint8Array(buffer);
-          let binary = '';
-          const segmentSize = 0x8000;
-          for (let offset = 0; offset < bytes.length; offset += segmentSize) {
-            binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + segmentSize, bytes.length)));
-          }
-          await DskStreaming.appendVideoRecordingChunk({ base64: btoa(binary) });
+          await appendAndroid(clock.push(new Uint8Array(await event.data.arrayBuffer())));
         }).catch((error) => {
           const message = error instanceof Error ? error.message : String(error);
           recordingErrorRef.current = message;
@@ -1043,15 +1047,16 @@ export default function App() {
         void (async () => {
           let saved = false;
           try {
-            if (nativeRecordingRef.current) {
+            if (clock) {
               await recordingWriteQueueRef.current;
               if (recordingErrorRef.current) throw new Error(recordingErrorRef.current);
+              await appendAndroid(clock.finish());
               const result = await DskStreaming.finishVideoRecording();
               nativeRecordingRef.current = false;
               saved = result.saved && result.bytes > 0;
               recordDiagnostic(saved ? 'info' : 'error', 'recording', 'Finalisation REC Android terminée', {
                 saved: result.saved, uri: result.uri, filename: result.filename, bytes: result.bytes,
-                audioTrackCount: audioTracks.length, mimeType: recorder.mimeType
+                audioTrackCount: audioTracks.length, mimeType: recorder.mimeType, opusClock: clock.stats
               });
               if (!saved) throw new Error('Android n’a pas confirmé une écriture vidéo non vide.');
               setRecordingMessage(`REC sauvegardé · Movies/DSK-MV · ${result.filename}`);

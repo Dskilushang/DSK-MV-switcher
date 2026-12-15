@@ -19,7 +19,16 @@ Les [cinq espaces et CAM 1–8](https://github.com/Dskilushang/DSK-MV-switcher/c
 | MEDIA | `App.tsx` : `startMedia` / `disconnectMedia`. `AudioMixerPanel.tsx` : `connectMedia` choisit une tranche libre, CH8 par défaut. `AudioEngine.ts` : `connectMediaElement` réutilise le même décodeur et préserve une affectation existante en cas d’échec. |
 | Master, PGM, REC | `AudioMixerPanel.tsx` : `prepareRecording`, `refreshMeters`. `AudioEngine.ts` : `getProgramStream`, `getMasterStereoMeters`. `App.tsx` : `toggleRecording` attache exactement une piste PGM avant `start()`, même si les entrées arrivent plus tard. |
 | Écoute, doublons, surcharge | `AudioEngine.ts` : `checkCapture`, `assertDistinctInput`, `cutMonitor`, `setMonitorEnabled`, `installLimiter` ; [`peakLimiter.js`](../src/audio/peakLimiter.js) applique un seul gain pour la paire stéréo. Pas de correction d’un signal déjà saturé en entrée. |
+| Horodatage REC Android | `App.tsx` : `ondataavailable` et `onstop` passent les blocs à [`WebmOpusClock.ts`](../src/audio/WebmOpusClock.ts) avant l’écriture MediaStore. Le plugin natif et le téléchargement web restent inchangés. |
 | Contrôles | [`android-mixer.test.mjs`](../tests/android-mixer.test.mjs) pour les régressions, [banc d’enregistrements](../tests/audio-p0/SOURCES.md) pour les correspondances entre sources et PCM décodé. |
+
+### Horodatage du fichier REC Android
+
+Le [banc Android 14 de `ad23701`](https://github.com/Dskilushang/DSK-MV-switcher/actions/runs/49445700616/job/152207056564) a **échoué** : 83 horodatages répétés sur 524 paquets Opus, dans huit prises. Les deux paquets de chaque paire contiennent des données distinctes. La répétition ne prouve ni un écho ni une coupure audible. Ce run n’est pas la livraison à installer.
+
+Le correctif ne s’applique qu’au flux WebM Android reconnu (Chrome, horloge en millisecondes, vidéo VP8/VP9 et Opus stéréo en paquets de 60 ms). Pour une paire espacée d’au plus 10 ms dans le même cluster, il écarte les deux dates, au maximum de 30 ms chacune, sans franchir les blocs voisins. Pas de déplacement de la vidéo, de réencodage, de suppression de paquets ni de recalage global. Les intervalles peuvent rester irréguliers. Un format imprévu ou un fragment en attente supérieur à 512 Kio désactive la correction pour la suite, sans jeter les octets.
+
+Le journal `Finalisation REC Android terminée` expose `opusClock` : paquets reconnus, `rawDuplicatePts` avant correction, nombre de dates ajustées, déplacement maximal et `bypass`. Le contrôle final reste indépendant : FFprobe lit le WebM extrait de `Movies/DSK-MV` ; deux dates audio identiques ou un retour en arrière font toujours échouer le test.
 
 ## Compiler la v04 sans réutiliser d’APK
 

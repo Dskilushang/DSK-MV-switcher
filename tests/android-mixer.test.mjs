@@ -680,6 +680,13 @@ test('Android: a pending REC cannot start twice, and a frozen PGM still supplies
     window.androidBridge = {};
     window.begins = 0;
     window.bytes = 0;
+    window.raw = [];
+    window.native = [];
+    const start = MediaRecorder.prototype.start;
+    MediaRecorder.prototype.start = function (...args) {
+      this.addEventListener('dataavailable', event => window.raw.push(event.data));
+      return start.apply(this, args);
+    };
     const methods = ['getRuntimeDiagnostics', 'beginVideoRecording', 'appendVideoRecordingChunk', 'finishVideoRecording'];
     window.Capacitor = {
       PluginHeaders: [{ name: 'DskStreaming', methods: methods.map(name => ({ name, rtype: 'promise' })) }],
@@ -689,7 +696,11 @@ test('Android: a pending REC cannot start twice, and a frozen PGM still supplies
           window.begins++;
           return new Promise(resolve => { window.begin = () => resolve({ started: true, filename: options.filename }); });
         }
-        if (name === 'appendVideoRecordingChunk') window.bytes += atob(options.base64).length;
+        if (name === 'appendVideoRecordingChunk') {
+          const data = atob(options.base64);
+          window.native.push(Uint8Array.from(data, c => c.charCodeAt(0)));
+          window.bytes += data.length;
+        }
         if (name === 'finishVideoRecording') return { saved: true, filename: 'frozen.webm', bytes: window.bytes };
       }
     };
@@ -706,6 +717,16 @@ test('Android: a pending REC cannot start twice, and a frozen PGM still supplies
   await button('REC ●').click();
   await button('REC OFF').waitFor();
   await page.getByText(/REC sauvegardé .*frozen.webm/).waitFor();
+  const saved = await page.evaluate(async () => {
+    const log = JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'));
+    const { opusClock } = log.find(e => e.message === 'Finalisation REC Android terminée').details;
+    const raw = new Uint8Array(await new Blob(window.raw).arrayBuffer());
+    const native = new Uint8Array(await new Blob(window.native).arrayBuffer());
+    return { opusClock, bytes: native.length, rawBytes: raw.length, identical: raw.every((b, i) => b === native[i]) };
+  });
+  assert.equal(saved.bytes, saved.rawBytes, 'pending tail flushed before native finish');
+  assert.ok(saved.opusClock.packets > 0 && !saved.opusClock.bypass);
+  if (!saved.opusClock.adjusted) assert.ok(saved.identical);
   assert.equal(await canvas.evaluate(c => c.toDataURL()), before);
 });
 
