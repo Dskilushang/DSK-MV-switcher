@@ -10,7 +10,7 @@ on:
       android_p0:
         description: 'Essai isolé Audio P0 (audio-p0) ou diagnostic des processus Android 14'
         type: choice
-        options: ['off', 'matrix', 'renderer-control', 'audio-p0', 'audio-archive']
+        options: ['off', 'matrix', 'renderer-control', 'audio-p0']
         default: 'off'
 
 env:
@@ -49,7 +49,7 @@ jobs:
           retention-days: 14
 
   build-camera-companion:
-    if: inputs.android_p0 != 'audio-p0' && inputs.android_p0 != 'audio-archive'
+    if: inputs.android_p0 != 'audio-p0'
     name: Build DSK Camera Android
     runs-on: ubuntu-latest
     defaults:
@@ -125,7 +125,6 @@ jobs:
           name: dsk-camera-android-debug
           path: camera-companion/android/app/build/outputs/apk/debug/app-debug.apk
   build:
-    if: inputs.android_p0 != 'audio-archive'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -444,43 +443,3 @@ jobs:
           path: ${{ runner.temp }}/results/
           if-no-files-found: warn
           retention-days: 90
-
-  copie:
-    name: Contrôler les empreintes avant et après copie sans branche ni tag
-    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'audio-archive' && github.repository == 'Dskilushang/DSK-MV-switcher' && github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      attestations: read
-      contents: write
-    steps:
-      # No checkout, no third-party action, no build, no user-controlled IDs.
-      # Use only the authenticated GitHub APIs for these already public ZIPs.
-      # No installation binary is added to a tree or referenced from Git history.
-      - name: Recontrôler les trois ZIP et la provenance du fichier APK
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          fetch() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$3"
-            printf '%s  %s\n' "$2" "$3" | sha256sum -c
-          }
-          fetch 16835756189 f08fc586c3a9b0aa4691426e4766d9c545ab7ee3109d5afe4b8e85aa149a5293 DSK-MV-Audio-P0-v04.zip
-          fetch 16836345257 89d84cd5522d142ebc3564c915c5a7c7b594b07d6ab4a9f180e79a307c1d1ab0 DSK-MV-Compilation-Audio-P0-v04.zip
-          fetch 16836291317 a90e8b928f80ee542c9f0d0e4adfb945d6bb8a0873bbbd28d7565aaffe918d14 DSK-MV-Mesures-Audio-P0-v04.zip
-          apk=DSK-MV-Audio-P0-v04.apk
-          test "$(unzip -Z1 DSK-MV-Audio-P0-v04.zip)" = "$apk"
-          unzip -p DSK-MV-Audio-P0-v04.zip "$apk" > "$apk"
-          printf '%s  %s\n' e55ecd69528f32b3d5ab866c899cac868c10f6c7e6840b1b6bad4096a921f63f "$apk" | sha256sum -c
-          gh attestation verify "$apk" -R "$GITHUB_REPOSITORY" --source-digest ad2370122fcfcd97998fdb3bf37dcf9482d56f24 \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-apk.yml" --deny-self-hosted-runners
-          for file in DSK-MV-Audio-P0-v04.zip DSK-MV-Compilation-Audio-P0-v04.zip DSK-MV-Mesures-Audio-P0-v04.zip; do
-            # Transfer via unreferenced API objects, as Actions redirects are
-            # unavailable to the independent checker. Do not update any ref.
-            oid=$(python3 -c 'import base64,json,sys; print(json.dumps(dict(encoding="base64",content=base64.b64encode(open(sys.argv[1], "rb").read()).decode())))' "$file" | gh api "repos/$GITHUB_REPOSITORY/git/blobs" --method POST --input - --jq '.sha')
-            test "$(git hash-object --no-filters "$file")" = "$oid"
-            echo "::notice title=$file::$oid"
-          done
