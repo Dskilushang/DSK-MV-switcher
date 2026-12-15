@@ -20,6 +20,28 @@ def pcm(path):
     return np.frombuffer(data, '<f4').reshape(-1, 2).astype(float)
 
 
+def luma(path):
+    # The 4:3 source is drawn onto the entire 16:9 PGM canvas. Compare at a
+    # common size. Keep every decoded frame (no FPS conversion or duplication).
+    data = subprocess.check_output([os.getenv('FFMPEG', 'ffmpeg'), '-nostdin', '-v', 'error',
+                                    '-xerror', '-i', path, '-map', '0:v:0', '-vsync', '0',
+                                    '-vf', 'scale=96:54,format=gray', '-f', 'rawvideo', '-'])
+    frames = np.frombuffer(data, 'u1').reshape(-1, 96 * 54).astype(float)
+    frames -= frames.mean(axis=1, keepdims=True)
+    return frames / np.maximum(1e-6, np.linalg.norm(frames, axis=1, keepdims=True))
+
+
+def match_film(path):
+    # A valid VP9 track, a moving clock, or the right soundtrack does not
+    # prove that CUT actually sent the picture from the MP4 to the recording.
+    scores = luma(path) @ luma(INPUT / 'friday.mp4').T
+    best = scores.max(axis=1)
+    found = best >= 0.90
+    return {'frames': len(best), 'matched': int(found.sum()),
+            'distinct': len(np.unique(scores.argmax(axis=1)[found])),
+            'median': round(float(np.median(best)), 4) if len(best) else None}
+
+
 def db(x):
     return np.round(20 * np.log10(np.maximum(x, 1e-8)), 2).tolist()
 
@@ -95,6 +117,11 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
               'reversedPts': int(np.sum(gaps < 0)), 'minPacketGapMs': round(gaps.min() * 1000, 2),
               'maxPacketGapMs': round(gaps.max() * 1000, 2)}
     check(not result['fullScale'], f'{name}: pleine échelle')
+    if name == 'video':
+        film = match_film(path)
+        result['film'] = film
+        check(film['distinct'] >= 4 and film['matched'] >= 0.8 * film['frames'],
+              'video: images du MP4 non confirmées dans REC')
     rec = reduce_rate(pcm48)
     if name in ['cam1', 'mix', 'stereo']:
         result['voice'] = match(rec[:, 0], speech)

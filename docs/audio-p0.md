@@ -30,6 +30,12 @@ Le correctif ne s’applique qu’au flux WebM Android reconnu (Chrome, horloge 
 
 Le journal `Finalisation REC Android terminée` expose `opusClock` : paquets reconnus, `rawDuplicatePts` avant correction, taille de la plus grande rafale (`maxBurst`), nombre de dates ajustées, déplacement maximal et `bypass`. Le contrôle final reste indépendant : FFprobe lit le WebM extrait de `Movies/DSK-MV` ; deux dates audio identiques ou un retour en arrière font toujours échouer le test.
 
+### Contrôle indépendant de l’image MEDIA
+
+Sur le [témoin Android 14 avec le même APK `0abc60d`](https://github.com/Dskilushang/DSK-MV-switcher/actions/runs/49450112024), la bande-son MP4 était reconnaissable, tout comme les images lues directement depuis le lecteur. En revanche, **aucune** des quatre images échantillonnées sur le canvas PGM ne correspondait au film. Même écart avec les décodeurs virtuels désactivés. Ce test sépare le décodage de la composition, mais ne décrit pas le téléphone réel.
+
+[`videoFrames.ts`](../src/video/videoFrames.ts) vérifie désormais à la première copie que le moteur lit vraiment l’option de conversion RGBA. Si `copyTo` ignore l’option, la régie utilise son chemin de dessin natif pour cette source avant même d’afficher la première copie. Une seule surface réutilisable est conservée sur les moteurs compatibles. Le [banc](../tests/audio-p0/analyse.py) recherche désormais aussi les images du MP4 dans le WebM publié, indépendamment du son.
+
 ## Compiler la v04 sans réutiliser d’APK
 
 Le mode manuel `android_p0=audio-p0` du [workflow Android](../.github/workflows/build-apk.yml) produit **DSK-MV Audio P0 v04**, `com.dskmv.app.audiop0v04`, code **4**. Ce n’est ni le paquet standard, ni `.essai`, ni `.audiop0`. La clé de débogage est générée sur le runner, jamais distribuée. Les autres modes ne sélectionnent pas cette identité.

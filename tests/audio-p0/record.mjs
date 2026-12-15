@@ -150,6 +150,7 @@ async function scenarios(p) {
     if (video) {
       await press('ENVOYER MEDIA VERS PVW');
       await press('CUT');
+      await p.waitForFunction(() => document.querySelector('.program .monitor-source')?.textContent === 'MEDIA');
     }
   }
 
@@ -189,20 +190,22 @@ async function scenarios(p) {
     } finally {
       if (sink) sink.kill('SIGTERM');
     }
-    const data = await p.evaluate(native => {
+    const data = await p.evaluate(({ native, film }) => {
       const entries = JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'));
       const last = msg => entries.filter(e => e.message === msg).at(-1)?.details;
       const start = last('Démarrage REC demandé');
       const saved = last(native ? 'Finalisation REC Android terminée' : 'Enregistrement REC terminé');
       const meters = entries.filter(e => e.category === 'audio-meter' && e.details.recording).at(-1).details;
+      const render = entries.filter(e => e.category === 'video' && e.details?.source === 'media-player').at(-1);
       return {
         count: start.connectedAudioInputs, audio: start.selectedAudioTrackCount, tracks: saved.audioTrackCount,
         signalAtStart: start.masterSignalAtStart, master: [meters.master.left.rmsDb, meters.master.right.rmsDb],
         gain: meters.masterGain, strips: meters.channels.map(c => [c.id, c.pan, c.input.rmsDb, c.postFader.rmsDb, c.gain]),
+        render: film && render ? { path: render.message, ...render.details } : undefined,
         bytes: saved.bytes ?? saved.blobSize, file: saved.filename, saved: saved.saved, opusClock: saved.opusClock,
         linkedLimiter: Boolean(last('Limiteur stéréo lié actif'))
       };
-    }, android);
+    }, { native: android, film: name === 'video' });
     if (android) {
       assert.ok(data.saved && /^DSK-MV_[\w.-]+\.webm$/.test(data.file));
       adb('pull', `/sdcard/Movies/DSK-MV/${data.file}`, path);

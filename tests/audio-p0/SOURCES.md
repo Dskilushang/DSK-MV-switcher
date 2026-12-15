@@ -13,13 +13,15 @@ Chaque dossier de campagne contient `session.json` (identité, état des pistes,
 | REC | Ce qui est recherché |
 |---|---|
 | `cam1` | voix seule, entrée CH1 après activation de la caméra, retour local refusé |
-| `video` | les deux canaux du MP4 envoyé au programme, audio sur CH8 |
+| `video` | images du MP4 après CUT et les deux canaux de sa bande-son, audio sur CH8 |
 | `audio`, `monitor-on`, `monitor-off` | orchestre seul pendant le cycle écoute OFF / ON / OFF, gain REC inchangé par rapport au passage correspondant de la source |
 | `master50` | orchestre avec Master à 50 %, soit environ −6,02 dB |
 | `mix` | voix et orchestre (gain CH8 à 50 %, CH1 à 100 % dans Chrome et 50 % sur le micro QEMU plus fort) en même temps, retour coupé à l’ouverture du micro |
 | `stereo` | PAN extrêmes, voix à gauche, orchestre à droite, Master à 50 % |
 
 `rms` et `peak` sont les niveaux en dBFS par canal. `fullScale` compte les échantillons flottants atteignant ou dépassant l’unité (48 kHz). `maxPacketGapMs` décrit les horodatages audio. Pour identifier un enregistrement, on cherche dans sa référence les passages les plus corrélés aux fenêtres de REC de 250 ms (moyennes par groupes de six échantillons, 8 kHz). `median` et `best` sont des corrélations normalisées, pas des notes de qualité. `gainDb` est le rapport des niveaux des fenêtres corrélées à au moins 0,7 ; il ne représente le gain du Master que pour une source isolée, sans modification du PAN ni changement du nombre de canaux.
+
+Pour `video`, FFmpeg décode chaque image du MP4 et de REC en luminance à 96 × 54 pixels. Le programme étire le MP4 4:3 sur le canvas 16:9. On retire la moyenne de chaque image et on recherche sa meilleure corrélation normalisée avec le film. Au moins 80 % des images enregistrées doivent atteindre 0,90 et correspondre à au moins quatre images différentes du film. Ce contrôle repère notamment un écran uniforme ou un blocage sur une seule image. Il ne mesure pas la fidélité des couleurs ni la synchronisation labiale.
 
 Dans Chrome, une sonde passive vérifie le retour numérique, l’unicité de la sortie, l’absence de cycle dans les connexions observées et l’identité de la piste PGM fournie à REC. Le lecteur est remis au début avec STOP / LECTURE avant les prises MEDIA pour comparer des passages voisins, y compris sur l’émulateur où le CUT peut prendre plusieurs secondes. `mediaStart` et `mediaEnd` sont les positions de lecture observées autour de REC. Les horodatages audio des WebM doivent être strictement croissants : `duplicatePts` et `reversedPts` sont comptés sur les fichiers publiés par l’application, avant tout décodage. Sur Android, `opusClock.rawDuplicatePts` compte séparément les répétitions dans le flux MediaRecorder avant [la correction locale des dates](../../docs/audio-p0.md#horodatage-du-fichier-rec-android). Le nombre de paquets lus par FFprobe doit correspondre à celui relevé par la régie.
 

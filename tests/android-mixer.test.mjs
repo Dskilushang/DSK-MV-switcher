@@ -91,8 +91,9 @@ function observeMixer() {
   window.journal = () => JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'));
 }
 
-async function startMixer(t) {
+async function startMixer(t, beforeCamera) {
   const { page, button } = await openApp(t, observeMixer);
+  if (beforeCamera) await page.evaluate(beforeCamera);
   await button('Activer').click();
   await button('Désactiver').waitFor();
   await button('AUDIO').click();
@@ -597,12 +598,16 @@ test('two inputs: channel gain/pan do not resample meters; AUDIO covers only an 
 });
 
 test('PGM, FREEZE and DIRECT use the same canvas; REC alone captures and keeps rendering under AUDIO', async t => {
-  const { page, button } = await startMixer(t);
-  await page.evaluate(() => {
+  const { page, button } = await startMixer(t, () => {
+    // Independently distinguish engines that convert YUV to RGBA (16 bytes)
+    // from those that ignore the format option and keep I420 (6 bytes).
+    const frame = new VideoFrame(new Uint8Array(6), { format: 'I420', timestamp: 0, codedWidth: 2, codedHeight: 2 });
+    const rgbaBytes = frame.allocationSize({ format: 'RGBA' });
+    frame.close();
     const copy = VideoFrame.prototype.copyTo;
     const close = VideoFrame.prototype.close;
     const m = window.metrics;
-    Object.assign(m, { copied: 0, closed: 0, pixels: new Set() });
+    Object.assign(m, { rgbaBytes, copied: 0, closed: 0, pixels: new Set() });
     VideoFrame.prototype.copyTo = function (buffer, options) {
       m.copied++;
       m.pixels.add(buffer);
@@ -611,10 +616,17 @@ test('PGM, FREEZE and DIRECT use the same canvas; REC alone captures and keeps r
     VideoFrame.prototype.close = function () { m.closed++; return close.call(this); };
     window.pgm = document.getElementById('program-canvas');
   });
+  const covered = await page.evaluate(() => window.metrics.draws);
   await button('Fermer le mixeur').click();
-  await page.waitForFunction(() => window.metrics.copied > 8);
+  await page.waitForFunction(n => window.metrics.draws > n + 8, covered);
   await button('FREEZE').click();
   await page.waitForFunction(() => window.metrics.closed === window.metrics.copied);
+  const [rgbaBytes, copies] = await page.evaluate(() => [window.metrics.rgbaBytes, window.metrics.copied]);
+  if (rgbaBytes === 16) assert.ok(copies > 8, 'reusable conversion stays active');
+  else {
+    assert.equal(rgbaBytes, 6);
+    assert.equal(copies, 1, 'native drawing after one unsupported copy');
+  }
   const frozen = await page.evaluate(() => window.pgm.toDataURL());
   await button('DIRECT').click();
   assert.deepEqual(await page.evaluate(() => {
@@ -644,6 +656,33 @@ test('PGM, FREEZE and DIRECT use the same canvas; REC alone captures and keeps r
   assert.equal(saved.details.audioTrackCount, 1);
   assert.deepEqual(await page.evaluate(() => [window.metrics.programs[0].stream.active,
     window.metrics.outputs[0].stream.active, window.captures.filter(s => s.active).length]), [false, true, 3]);
+});
+
+test('a WebView ignoring the RGBA option cannot send a plausible but corrupt plane to PGM', async t => {
+  const { page, button } = await openApp(t, observeMixer);
+  await page.evaluate(() => {
+    const m = window.metrics;
+    Object.assign(m, { attempts: 0, nativeDraws: 0, badDraws: 0 });
+    VideoFrame.prototype.copyTo = async function (buffer) {
+      m.attempts++;
+      buffer.fill(255); // layout alone says nothing about the image
+      return [{ stride: this.visibleRect.width * 4, offset: 0 }];
+    };
+    const draw = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
+      if (this.canvas.id === 'program-canvas') {
+        if (source === document.getElementById('local-camera')) m.nativeDraws++;
+        else m.badDraws++;
+      }
+      return draw.call(this, source, ...args);
+    };
+  });
+  await button('Activer').click();
+  await page.waitForFunction(() => window.metrics.draws >= 8);
+  const counts = await page.evaluate(() => [window.metrics.attempts, window.metrics.nativeDraws, window.metrics.badDraws]);
+  assert.equal(counts[0], 1);
+  assert.ok(counts[1] >= 8);
+  assert.equal(counts[2], 0);
 });
 
 test('an unsupported frame conversion falls back once; failed REC releases video and can retry', async t => {
