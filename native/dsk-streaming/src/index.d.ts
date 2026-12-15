@@ -3,6 +3,12 @@ import type { Plugin } from '@capacitor/core';
 export interface BackgroundStreamOptions {
   title?: string;
   text?: string;
+  /** Keep the active local camera capture eligible for background operation. */
+  cameraActive?: boolean;
+  /** Keep user-started MEDIA audio/video playback active in the background. */
+  mediaPlaybackActive?: boolean;
+  /** Preserve the existing OBS LIVE background session. */
+  liveActive?: boolean;
 }
 
 export interface H264EncoderProbeOptions {
