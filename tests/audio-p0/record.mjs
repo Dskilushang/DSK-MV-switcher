@@ -8,7 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { _android, chromium } from 'playwright-core';
 
-const [, , mode, inputs, out] = process.argv;
+const [, , mode, inputs, out, suite] = process.argv;
+const phases = suite === 'phases';
 assert.ok(['browser', 'emulator'].includes(mode) && inputs && out);
 const android = mode === 'emulator';
 const app = 'com.dskmv.app.audiop0v05';
@@ -71,8 +72,8 @@ async function scenarios(p) {
     const { buildRun, buildCommit } = log.filter(e => e.category === 'session').at(-1).details;
     return { buildRun, buildCommit };
   });
-  assert.equal(results.build.buildCommit, process.env.GITHUB_SHA || null);
-  assert.equal(results.build.buildRun, process.env.GITHUB_RUN_ID || null);
+  assert.equal(results.build.buildCommit, phases ? process.env.TESTED_COMMIT : process.env.GITHUB_SHA || null);
+  assert.equal(results.build.buildRun, phases ? process.env.TESTED_RUN : process.env.GITHUB_RUN_ID || null);
   notice('Session', results.build);
 
   function virtualMic() {
@@ -123,12 +124,12 @@ async function scenarios(p) {
     notice('CH1 live · écoute demandée', track);
   }
 
-  async function load(kind) {
+  async function load(kind, tone = false) {
     const video = kind === 'video';
-    const name = video ? 'friday.mp4' : 'strings.ogg';
+    const name = video ? 'friday.mp4' : tone ? 'tone.wav' : 'strings.ogg';
     await press('MEDIA');
     await p.locator(`input[accept="${kind}/*"]`).setInputFiles({
-      name, mimeType: video ? 'video/mp4' : 'audio/ogg', buffer: readFileSync(resolve(inputs, name))
+      name, mimeType: video ? 'video/mp4' : tone ? 'audio/wav' : 'audio/ogg', buffer: readFileSync(resolve(inputs, name))
     });
     await p.waitForFunction(isVideo => {
       const el = document.querySelector('#media-player');
@@ -163,8 +164,8 @@ async function scenarios(p) {
 
   // The independent host recording also runs with REC completely stopped:
   // starting MediaRecorder must not be what opens the playback path.
-  function captureOutput(name) {
-    const sink = spawn('parec', ['--device=regie.monitor', '--rate=48000', '--channels=2',
+  function captureOutput(name, source = 'regie.monitor', channels = 2) {
+    const sink = spawn('parec', [`--device=${source}`, '--rate=48000', `--channels=${channels}`,
       '--format=s16le', '--latency-msec=40', '--raw', resolve(out, `${name}.raw`)]);
     const closed = new Promise(resolve => sink.once('close', resolve));
     return async () => {
@@ -264,6 +265,11 @@ async function scenarios(p) {
     if (media) assert.ok(mediaEnd > mediaStart + 1, `${name}: lecture interrompue`);
   }
 
+  if (phases) {
+    const { continuity } = await import('./phases.mjs');
+    return continuity({ p, out, android, results, adb, notice, button, press, monitor, load, camera, captureOutput });
+  }
+
   await load('video'); // MEDIA alone, no prior manual ON or mic permission request
   await record('video', [8]);
   await press('CUT');
@@ -334,7 +340,7 @@ async function run() {
         if (url.origin !== 'https://dsk.invalid') return route.abort();
         return route.fulfill({ path: dist + (url.pathname === '/' ? 'index.html' : url.pathname.slice(1)) });
       });
-      await page.addInitScript(observe);
+      if (!phases) await page.addInitScript(observe);
       await page.goto('https://dsk.invalid/');
       await scenarios(page);
     } finally {
