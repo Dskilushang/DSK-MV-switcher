@@ -344,22 +344,53 @@ test('one mic cannot be summed twice; refresh does not open a probe and a simula
   assert.equal(await page.evaluate(() => window.captures.filter(s => s.active).length), 2);
 });
 
-test('monitor OFF/ON/OFF, route change and mic interlock never affect the single PGM', async t => {
+// Independent, passive PCM reads on the actual nodes connected to the device
+// and PGM. An enabled button, a gain value or a moving VU is not a sound test.
+function observeOutput() {
+  const { monitor, outputs } = window.metrics;
+  const probe = node => {
+    const split = node.context.createChannelSplitter(2);
+    node.connect(split);
+    const analysers = [0, 1].map(i => {
+      const analyser = node.context.createAnalyser();
+      split.connect(analyser, i);
+      return analyser;
+    });
+    const buffer = new Float32Array(2048);
+    return () => analysers.map(a => {
+      a.getFloatTimeDomainData(buffer);
+      return Math.max(...buffer.map(Math.abs));
+    });
+  };
+  window.localPeaks = probe(monitor);
+  window.pgmPeaks = probe(outputs[0].tap);
+}
+
+test('MEDIA opens the return, respects OFF and never auto-monitors a mic; explicit ON plays CAM 1', async t => {
   const { page, button } = await openApp(t, observeMixer);
   await button('MEDIA').click();
   await page.locator('input[accept="audio/*"]').setInputFiles(toneWav());
   await button('BOUCLE OFF').click();
   await button('LECTURE').click();
   await page.getByText('CH 8 CONNECTÉ', { exact: true }).waitFor();
+  await page.evaluate(observeOutput);
   await button('AUDIO').click();
   const off = button('ÉCOUTE LOCALE · OFF');
   const on = button('ÉCOUTE LOCALE · ON');
-  const silent = () => page.waitForFunction(() => window.metrics.monitor.gain.value === 0);
-  const audible = () => page.waitForFunction(() => window.metrics.monitor.gain.value > 0.17);
-  await silent();
-  await off.click();
+  const silent = () => page.waitForFunction(() => localPeaks().every(x => x === 0) && pgmPeaks().every(x => x > 0.001));
+  const audible = () => page.waitForFunction(() => localPeaks().every(x => x > 0.0001) && pgmPeaks().every(x => x > 0.001));
+  await on.waitFor();
   await audible();
+  // Quiet mono WAV, centre pan, no gain changes: two equal sides, -14.89 dB return.
+  const { local, pgm } = await page.evaluate(() => ({ local: localPeaks(), pgm: pgmPeaks() }));
+  assert.ok(local.every((x, i) => Math.abs(x / pgm[i] - 0.18) < 0.002));
   await on.click();
+  await silent();
+  await button('MEDIA').click();
+  await button('STOP').click();
+  await button('LECTURE').click();
+  await page.waitForFunction(() => document.querySelector('#media-player').currentTime > 0.3);
+  await button('AUDIO').click();
   await silent();
   await off.click();
   await audible();
@@ -372,11 +403,69 @@ test('monitor OFF/ON/OFF, route change and mic interlock never affect the single
   await button('AUDIO').click();
   await page.getByText('CH 1 connecté', { exact: true }).waitFor();
   await silent();
-  await off.click();
-  await page.getByText(/Écoute locale bloquée/).waitFor();
+  await button('MEDIA').click();
+  await button('STOP').click();
+  await button('LECTURE').click();
+  await page.waitForFunction(() => document.querySelector('#media-player').currentTime > 0.3);
+  await button('AUDIO').click();
   await off.waitFor();
   await silent();
+  await off.click();
+  await on.waitFor();
+  await audible();
+  // No MEDIA left to hide a missing CAM 1 track, then mute both strips.
+  await page.getByRole('article').last().getByText('MUTE', { exact: true }).click();
+  await page.waitForTimeout(350);
+  await audible();
+  await page.getByRole('article').first().getByText('MUTE', { exact: true }).click();
+  await page.waitForFunction(() => [...localPeaks(), ...pgmPeaks()].every(x => x < 1e-7));
+  await page.evaluate(() => metrics.monitor.context.dispatchEvent(new Event('sinkchange')));
+  await off.waitFor();
   assert.deepEqual(await page.evaluate(() => window.metrics.outputs.map(o => o.stream.active)), [true]);
+});
+
+test('a suspended context resumes on foreground without reopening the microphone return', async t => {
+  const { page, button } = await openApp(t, observeMixer);
+  await button('Activer').click();
+  await button('AUDIO').click();
+  await page.getByText('CH 1 connecté', { exact: true }).waitFor();
+  await page.evaluate(observeOutput);
+  await button('ÉCOUTE LOCALE · OFF').click();
+  await page.waitForFunction(() => localPeaks().every(x => x > 0.0001));
+  await page.evaluate(async () => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await metrics.monitor.context.suspend();
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForFunction(() => metrics.monitor.context.state === 'running' && localPeaks().every(x => x === 0)
+    && pgmPeaks().every(x => x > 0.001));
+  await button('ÉCOUTE LOCALE · OFF').click();
+  await page.waitForFunction(() => localPeaks().every(x => x > 0.0001));
+});
+
+test('replacing a pending picker stream cancels it; only the new file reaches CH2 and the output', async t => {
+  const { page, button } = await openApp(t, observeMixer);
+  await page.evaluate(() => {
+    const stream = File.prototype.stream;
+    File.prototype.stream = function () {
+      if (this.name !== 'slow.wav') return stream.call(this);
+      return new ReadableStream({ cancel() { window.cancelled = true; } });
+    };
+  });
+  await button('MEDIA').click();
+  const input = page.locator('input[accept="audio/*"]');
+  await input.setInputFiles({ ...toneWav(500), name: 'slow.wav' });
+  await input.setInputFiles(toneWav());
+  await page.getByLabel('Canal audio Media').selectOption('2');
+  await button('ROUTER AUDIO').click();
+  await page.getByText('CH 2 CONNECTÉ', { exact: true }).waitFor();
+  await page.evaluate(observeOutput);
+  await button('LECTURE').click();
+  await page.waitForFunction(() => window.cancelled && localPeaks().every(x => x > 0.002));
+  assert.deepEqual(await page.evaluate(() => journal().filter(e => e.category === 'media' && e.details?.snapshot).map(e => e.details.type)), ['audio/wav']);
+  assert.equal(await page.evaluate(() => metrics.players), 1);
 });
 
 test('the linked peak limiter protects actual encoded audio under overload, with no monitoring or global trim', async t => {
@@ -387,6 +476,7 @@ test('the linked peak limiter protects actual encoded audio under overload, with
   await button('LECTURE').click();
   await page.getByText('CH 8 CONNECTÉ', { exact: true }).waitFor();
   await button('AUDIO').click();
+  await button('ÉCOUTE LOCALE · ON').click();
   await button('ÉCOUTE LOCALE · OFF').waitFor();
   await page.getByRole('article').last().getByRole('slider', { name: 'GAIN' }).press('End');
   await page.getByLabel('Fader vertical PGM master').fill('2');

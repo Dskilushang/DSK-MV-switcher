@@ -57,7 +57,19 @@ export interface VideoRecordingFinishResult {
   bytes: number;
 }
 
+type StreamVolume = { value: number; max: number; muted?: boolean };
+
 export interface NativeRuntimeDiagnostics {
+  audioReadFailed?: boolean;
+  audio?: {
+    recordPermission: boolean;
+    micMuted: boolean;
+    mode: number;
+    music: StreamVolume;
+    voiceCall: StreamVolume;
+    /** AudioDeviceInfo types only; no device names or inferred active route. */
+    availableOutputTypes?: number[];
+  };
   pid: number;
   processName: string;
   /** When the plugin first observed this host process (Unix milliseconds). */

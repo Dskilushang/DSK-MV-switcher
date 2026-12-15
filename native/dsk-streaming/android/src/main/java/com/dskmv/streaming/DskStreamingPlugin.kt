@@ -1,5 +1,6 @@
 package com.dskmv.streaming
 
+import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
@@ -7,6 +8,8 @@ import android.app.ApplicationExitInfo
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Debug
@@ -16,6 +19,7 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
+import androidx.core.content.ContextCompat
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -81,6 +85,28 @@ class DskStreamingPlugin : Plugin() {
         super.handleOnDestroy()
     }
 
+    // Read only. Available devices are not proof of the route used by WebView.
+    // Never force speakerphone, change Android volume or request another mic.
+    private fun audioState(): JSObject {
+        val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        fun volume(stream: Int): JSObject = JSObject().apply {
+            put("value", manager.getStreamVolume(stream))
+            put("max", manager.getStreamMaxVolume(stream))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) put("muted", manager.isStreamMute(stream))
+        }
+        return JSObject().apply {
+            put("recordPermission", ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            put("micMuted", manager.isMicrophoneMute)
+            put("mode", manager.mode)
+            put("music", volume(AudioManager.STREAM_MUSIC))
+            put("voiceCall", volume(AudioManager.STREAM_VOICE_CALL))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val types = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.distinct()
+                put("availableOutputTypes", org.json.JSONArray(types))
+            }
+        }
+    }
+
     @PluginMethod
     fun getRuntimeDiagnostics(call: PluginCall) {
         try {
@@ -111,6 +137,12 @@ class DskStreamingPlugin : Plugin() {
                 .put("systemAvailableMemoryBytes", systemMemory.availMem)
                 .put("systemLowMemory", systemMemory.lowMemory)
                 .put("systemThresholdBytes", systemMemory.threshold)
+            try {
+                response.put("audio", audioState())
+            } catch (_: RuntimeException) {
+                // A vendor restriction on audio queries must not break process diagnostics.
+                response.put("audioReadFailed", true)
+            }
             val historicalExits = org.json.JSONArray()
             val exitInfoAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
             if (exitInfoAvailable) {

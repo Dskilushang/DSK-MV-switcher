@@ -83,9 +83,7 @@ export async function configure(page, scenario, clip) {
   }
   if (scenario.monitor) {
     await press(page, 'ÉCOUTE LOCALE · OFF');
-    await page.getByText(/Écoute locale bloquée/).waitFor();
-    await press(page, 'Masquer le message');
-    await button(page, 'ÉCOUTE LOCALE · OFF').waitFor();
+    await button(page, 'ÉCOUTE LOCALE · ON').waitFor();
   }
   await press(page, 'Fermer le mixeur');
   if (scenario.rec) {
@@ -128,7 +126,7 @@ export async function finish(page, scenario) {
   assert.equal(mode, scenario.rec ? 'recording' : scenario.audio ? 'covered' : 'monitor');
   if (scenario.audio) {
     assert.equal(await page.getByRole('article').getByText('DÉCONNECTER', { exact: true }).count(), scenario.singleMic ? 1 : 2);
-    await button(page, 'ÉCOUTE LOCALE · OFF').waitFor();
+    await button(page, `ÉCOUTE LOCALE · ${scenario.monitor ? 'ON' : 'OFF'}`).waitFor();
     await press(page, 'Fermer le mixeur');
   }
   if (scenario.rec) {

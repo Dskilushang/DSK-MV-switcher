@@ -11,7 +11,7 @@ import { _android, chromium } from 'playwright-core';
 const [, , mode, inputs, out] = process.argv;
 assert.ok(['browser', 'emulator'].includes(mode) && inputs && out);
 const android = mode === 'emulator';
-const app = 'com.dskmv.app.audiop0v04';
+const app = 'com.dskmv.app.audiop0v05';
 const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', timeout: 30000 }).trim();
 const log = (title, entry) => console.log(`${title} ${JSON.stringify(entry)}`);
 const notice = (title, entry) => console.log(`::notice title=${title}::${JSON.stringify(entry)}`);
@@ -112,9 +112,7 @@ async function scenarios(p) {
     if (android) virtualMic();
     await button(monitor(false)).waitFor();
     await press(monitor(false));
-    await p.getByText(/Écoute locale bloquée/).waitFor();
-    await press('Masquer le message');
-    await button(monitor(false)).waitFor();
+    await button(monitor(true)).waitFor();
     const track = await p.evaluate(() => {
       const log = JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'));
       const t = log.filter(e => e.message === 'Capture microphone obtenue').at(-1).details.tracks[0];
@@ -122,7 +120,7 @@ async function scenarios(p) {
     });
     assert.ok(track.enabled && track.state === 'live');
     results.camera = track;
-    notice('CH1 live · retour bloqué', track);
+    notice('CH1 live · écoute demandée', track);
   }
 
   async function load(kind) {
@@ -136,8 +134,14 @@ async function scenarios(p) {
       const el = document.querySelector('#media-player');
       return el.readyState >= 1 && Boolean(el.videoWidth) === isVideo;
     }, video);
+    // Exercise both auto-patch and the Z2453 sequence (route to CH2 before play).
+    if (!video) {
+      await p.getByLabel('Canal audio Media').selectOption('2');
+      await press('ROUTER AUDIO');
+      await p.getByText('CH 2 CONNECTÉ', { exact: true }).waitFor();
+    }
     await press('LECTURE');
-    await p.getByText('CH 8 CONNECTÉ', { exact: true }).waitFor();
+    await p.getByText(`CH ${video ? 8 : 2} CONNECTÉ`, { exact: true }).waitFor();
     await p.waitForFunction(() => {
       const m = document.querySelector('#media-player');
       return m.currentTime > 0.45 && !m.paused && !m.muted;
@@ -145,8 +149,11 @@ async function scenarios(p) {
     const media = await p.locator('#media-player').evaluate(m => ({
       width: m.videoWidth, height: m.videoHeight, decodedAudioBytes: m.webkitAudioDecodedByteCount
     }));
-    results[kind] = media;
-    log(`MEDIA ${kind} CH8`, media);
+    const source = await p.evaluate(() => JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'))
+      .filter(e => e.message === 'Source MEDIA préparée').at(-1)?.details);
+    assert.ok(source?.snapshot && source.bytes === statSync(resolve(inputs, name)).size);
+    results[kind] = { ...media, source };
+    log(`MEDIA ${kind} CH${video ? 8 : 2}`, results[kind]);
     if (video) {
       await press('ENVOYER MEDIA VERS PVW');
       await press('CUT');
@@ -154,10 +161,23 @@ async function scenarios(p) {
     }
   }
 
-  async function record(name, strips, gain = 1, listening = false) {
+  // The independent host recording also runs with REC completely stopped:
+  // starting MediaRecorder must not be what opens the playback path.
+  function captureOutput(name) {
+    const sink = spawn('parec', ['--device=regie.monitor', '--rate=48000', '--channels=2',
+      '--format=s16le', '--latency-msec=40', '--raw', resolve(out, `${name}.raw`)]);
+    const closed = new Promise(resolve => sink.once('close', resolve));
+    return async () => {
+      sink.kill('SIGTERM');
+      await closed;
+    };
+  }
+
+  async function record(name, strips, gain = 1, listening = true) {
     await press('AUDIO');
     await button(monitor(listening)).waitFor();
-    if (strips.includes(8)) {
+    const media = strips.includes(8) || strips.includes(2);
+    if (media) {
       // Compare the same passage at each gain. In particular, the 6 s film
       // must not have ended during the PVW/CUT and workspace changes.
       await press('MEDIA');
@@ -171,24 +191,36 @@ async function scenarios(p) {
     await press('Régie vidéo'); // request a fresh diagnostic even when AUDIO is closed
     await delay(300);
     const path = resolve(out, `${name}.webm`);
-    const sink = android && spawn('parec', ['--device=regie.monitor', '--rate=48000', '--channels=2',
-      '--format=s16le', '--latency-msec=40', '--raw', resolve(out, `${name}.raw`)]);
+    if (android && ['cam1', 'audio', 'mix'].includes(name)) {
+      await button('REC OFF').waitFor();
+      const stop = captureOutput(`${name}-live`);
+      await delay(3600);
+      await stop();
+      await button('REC OFF').waitFor();
+    }
+    const stop = android && captureOutput(name);
     const clock = () => p.locator('#media-player').evaluate(m => Number(m.currentTime.toFixed(3)));
-    const mediaStart = strips.includes(8) ? await clock() : null;
+    const mediaStart = media ? await clock() : null;
     let tap, mediaEnd;
     try {
       await press('REC OFF');
       await button('REC ●').waitFor();
-      await delay(1500);
-      if (!android) tap = await p.evaluate(() => window.readReturn());
-      await delay(1500);
-      if (strips.includes(8)) mediaEnd = await clock();
+      if (android) {
+        await delay(3000);
+      } else {
+        for (let i = 0; i < 5; i++) {
+          await delay(600);
+          const sample = await p.evaluate(() => window.readReturn());
+          if (!tap || tap.peak < sample.peak) tap = sample;
+        }
+      }
+      if (media) mediaEnd = await clock();
       const download = !android && p.waitForEvent('download');
       await press('REC ●');
       await button('REC OFF').waitFor();
       if (download) await (await download).saveAs(path);
     } finally {
-      if (sink) sink.kill('SIGTERM');
+      if (stop) await stop();
     }
     const data = await p.evaluate(({ native, film }) => {
       const entries = JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'));
@@ -200,6 +232,8 @@ async function scenarios(p) {
       return {
         count: start.connectedAudioInputs, audio: start.selectedAudioTrackCount, tracks: saved.audioTrackCount,
         signalAtStart: start.masterSignalAtStart, master: [meters.master.left.rmsDb, meters.master.right.rmsDb],
+        context: meters.contextState, rate: meters.sampleRate, output: meters.output, player: meters.media,
+        system: entries.filter(e => e.category === 'runtime-snapshot').at(-1)?.details.native?.audio,
         gain: meters.masterGain, strips: meters.channels.map(c => [c.id, c.pan, c.input.rmsDb, c.postFader.rmsDb, c.gain]),
         render: film && render ? { path: render.message, ...render.details } : undefined,
         bytes: saved.bytes ?? saved.blobSize, file: saved.filename, saved: saved.saved, opusClock: saved.opusClock,
@@ -215,62 +249,53 @@ async function scenarios(p) {
     assert.equal(data.count, strips.length);
     assert.deepEqual(data.strips.map(s => s[0]), strips);
     assert.equal(data.gain, gain);
+    assert.equal(data.context, 'running');
+    assert.equal(data.output.limiter, 'worklet');
+    assert.equal(data.output.pgmTrack.readyState, 'live');
+    assert.equal(data.output.enabled, listening);
+    assert.ok(Math.abs(data.output.gain - (listening ? 0.18 : 0)) < 0.0001);
+    if (android) assert.ok(data.system.recordPermission && !data.system.micMuted && !data.system.music.muted);
     if (tap) {
       assert.ok(tap.sameTrack && tap.targets === 1);
       assert.equal(tap.peak > 0.00001, listening);
     }
     results.recordings[name] = { ...data, listening, tap, mediaStart, mediaEnd };
     log(`REC ${name}`, results.recordings[name]);
-    if (strips.includes(8)) assert.ok(mediaEnd > mediaStart + 1, `${name}: lecture interrompue`);
+    if (media) assert.ok(mediaEnd > mediaStart + 1, `${name}: lecture interrompue`);
   }
 
-  await camera();
-  await record('cam1', [1]);
-  await press('Désactiver');
-  await load('video');
+  await load('video'); // MEDIA alone, no prior manual ON or mic permission request
   await record('video', [8]);
   await press('CUT');
   await press('MEDIA');
   await press('RETIRER');
   await p.waitForFunction(() => !document.querySelector('#media-player').hasAttribute('src'));
   await load('audio');
-  await record('audio', [8]);
-  await press('AUDIO');
-  await press(monitor(false));
-  await record('monitor-on', [8], 1, true);
+  await record('audio', [2]);
   await press('AUDIO');
   await press(monitor(true));
-  await record('monitor-off', [8]);
+  await record('monitor-off', [2], 1, false); // stop/play cannot override explicit OFF
+  await press('AUDIO');
+  await press(monitor(false));
+  await record('monitor-on', [2]);
   await press('AUDIO');
   await master.fill('0.5');
-  await record('master50', [8], 0.5);
+  await record('master50', [2], 0.5);
   await press('AUDIO');
   await master.fill('1');
-  await press(monitor(false));
-  await button(monitor(true)).waitFor();
-  await camera(); // must cut the already enabled local return
-  // Balance the recordings with the real strip controls. The QEMU input was
-  // ~6 dB hotter than the browser for the same reference in run 49445700616.
-  const trims = android ? [1, 8] : [8];
-  const trim = id => p.getByRole('article').nth(id - 1).getByRole('slider', { name: 'GAIN' });
-  for (const id of trims) {
-    await trim(id).evaluate(knob => {
-      for (let i = 0; i < 50; i++) knob.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-    });
-    assert.equal(await trim(id).getAttribute('aria-valuenow'), '0.5');
-  }
-  await record('mix', [1, 8]);
-  assert.deepEqual(results.recordings.mix.strips.map(s => s[4]), [android ? 0.5 : 1, 0.5]);
+  await press('MEDIA');
+  await press('RETIRER');
+  await camera(); // must cut the previously enabled return, then allow an explicit ON
+  await record('cam1', [1]);
+  await load('audio');
+  await record('mix', [1, 2]);
+  assert.deepEqual(results.recordings.mix.strips.map(s => s[4]), [1, 1]);
   await press('AUDIO');
-  for (const id of trims) {
-    await trim(id).dispatchEvent('dblclick');
-    assert.equal(await trim(id).getAttribute('aria-valuenow'), '1');
-  }
-  for (const [id, key] of [[1, 'Home'], [8, 'End']]) {
+  for (const [id, key] of [[1, 'Home'], [2, 'End']]) {
     await p.getByRole('article').nth(id - 1).getByRole('slider', { name: 'PAN' }).dispatchEvent('keydown', { key });
   }
   await master.fill('0.5');
-  await record('stereo', [1, 8], 0.5);
+  await record('stereo', [1, 2], 0.5);
   assert.deepEqual(results.recordings.stereo.strips.map(s => s[1]), [-1, 1]);
   assert.deepEqual(results.errors, []);
   notice('Tranches et Master L/R des prises', Object.fromEntries(Object.entries(results.recordings)
@@ -296,7 +321,8 @@ async function run() {
   } else {
     const browser = await chromium.launch({
       ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-      args: ['--mute-audio', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+      ignoreDefaultArgs: ['--mute-audio'],
+      args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
         `--use-file-for-fake-audio-capture=${resolve(inputs, 'speech.wav')}`]
     });
     try {

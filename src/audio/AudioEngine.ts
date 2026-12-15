@@ -38,6 +38,8 @@ export type AudioEngineOptions = {
   onMonitorChange?: (enabled: boolean) => void;
 };
 
+type StereoTap = { splitter: ChannelSplitterNode; left: AnalyserNode; right: AnalyserNode };
+
 export const DEFAULT_AUDIO_CHANNEL_COUNT = 8;
 export const MAX_AUDIO_CHANNEL_COUNT = 32;
 const METER_FFT_SIZE = 2048;
@@ -68,13 +70,15 @@ export class AudioEngine {
   private readonly onMonitorChange?: (enabled: boolean) => void;
   private readonly monitorGain: GainNode;
   private readonly masterAnalyser: AnalyserNode;
-  private readonly masterSplitter: ChannelSplitterNode;
-  private readonly masterLeftAnalyser: AnalyserNode;
-  private readonly masterRightAnalyser: AnalyserNode;
+  private readonly masterMeters: StereoTap;
+  private readonly monitorMeters: StereoTap;
   private readonly programDestination: MediaStreamAudioDestinationNode;
   private readonly isoDestinations = new Map<AnalyserNode, MediaStreamAudioDestinationNode>();
   private disposed = false;
+  private intentionallySuspended = false;
   private monitorEnabled = false;
+  private monitorOptOut = false;
+  private pendingCaptures = 0;
   private monitorLevel = 0.18;
 
   constructor(options: AudioEngineOptions = {}) {
@@ -98,11 +102,6 @@ export class AudioEngine {
     this.monitorGain.gain.value = 0;
     this.masterAnalyser = this.context.createAnalyser();
     this.masterAnalyser.fftSize = METER_FFT_SIZE;
-    this.masterSplitter = this.context.createChannelSplitter(2);
-    this.masterLeftAnalyser = this.context.createAnalyser();
-    this.masterRightAnalyser = this.context.createAnalyser();
-    this.masterLeftAnalyser.fftSize = METER_FFT_SIZE;
-    this.masterRightAnalyser.fftSize = METER_FFT_SIZE;
     this.programDestination = this.context.createMediaStreamDestination();
 
     // Never expose the unprotected sum to PGM, meters or monitor, including
@@ -113,13 +112,15 @@ export class AudioEngine {
     this.masterAnalyser.connect(this.programDestination);
     this.masterAnalyser.connect(this.monitorGain);
     this.monitorGain.connect(this.context.destination);
-    this.masterAnalyser.connect(this.masterSplitter);
-    this.masterSplitter.connect(this.masterLeftAnalyser, 0);
-    this.masterSplitter.connect(this.masterRightAnalyser, 1);
+    // Passive taps, not additional playback paths. The second pair reads the
+    // PCM actually handed to Web Audio's destination, *after* local OFF/level.
+    this.masterMeters = this.createStereoTap(this.masterAnalyser);
+    this.monitorMeters = this.createStereoTap(this.monitorGain);
 
     this.context.addEventListener('sinkchange', this.cutMonitor);
     navigator.mediaDevices?.addEventListener('devicechange', this.cutMonitor);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
+    document.addEventListener('click', this.resumeIfInterrupted, true);
 
     for (let id = 1; id <= channelCount; id += 1) {
       this.createChannel(id, `CH ${id}`);
@@ -172,6 +173,7 @@ export class AudioEngine {
 
   async resume(): Promise<void> {
     this.assertActive();
+    this.intentionallySuspended = false;
     const before = this.context.state;
     try {
       if (before !== 'running') await this.context.resume();
@@ -187,6 +189,7 @@ export class AudioEngine {
 
   async suspend(): Promise<void> {
     this.assertActive();
+    this.intentionallySuspended = true;
     if (this.context.state === 'running') await this.context.suspend();
   }
 
@@ -247,6 +250,7 @@ export class AudioEngine {
     this.assertDistinctInput(this.inputDevices.find(input => input.deviceId === requestedId)
       ?? { deviceId: requestedId, label: '', groupId: '' });
     this.cutMonitor();
+    this.pendingCaptures++;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -272,6 +276,8 @@ export class AudioEngine {
     } catch (error) {
       recordDiagnostic('error', 'audio-input', 'Échec getUserMedia audio', { error, deviceId: deviceId ? 'selected-device' : 'default-device', requestedChannels });
       throw error;
+    } finally {
+      this.pendingCaptures--;
     }
   }
 
@@ -419,13 +425,23 @@ export class AudioEngine {
     recordDiagnostic('debug', 'audio-mix', 'Gain Master modifié', { gain });
   }
 
-  private readonly onVisibilityChange = () => {
-    if (document.hidden) this.cutMonitor();
+  // A WebView may suspend its context across the Android file picker or a
+  // loss of focus. Retry on foreground and on a trusted gesture if required.
+  // Resuming the graph must never re-arm a microphone return.
+  private readonly resumeIfInterrupted = () => {
+    const { state } = this.context;
+    if (this.disposed || this.intentionallySuspended || document.hidden || state === 'running' || state === 'closed') return;
+    void this.resume().catch(() => { /* resume() already logged the failure */ });
+  };
+
+  private readonly onVisibilityChange = (event: Event) => {
+    if (document.hidden) this.cutMonitor(event);
+    else this.resumeIfInterrupted();
   };
 
   // Emergency cut before a capture opens or the output route changes. Cancel
   // even a pending fade so no tail can be sent back into the microphone.
-  private readonly cutMonitor = () => {
+  private readonly cutMonitor = (event?: Event) => {
     if (this.disposed) return;
     const gain = this.monitorGain.gain;
     const time = this.context.currentTime;
@@ -434,16 +450,31 @@ export class AudioEngine {
     if (!this.monitorEnabled) return;
     this.monitorEnabled = false;
     this.onMonitorChange?.(false);
-    recordDiagnostic('warning', 'audio-monitor', 'Retour local coupé par sécurité', { enabled: false, level: 0 });
+    recordDiagnostic('warning', 'audio-monitor', 'Retour local coupé par sécurité', {
+      enabled: false, level: 0, reason: event?.type ?? 'capture'
+    });
   };
+
+  // Only a user-initiated MEDIA playback/patch can open the return without
+  // pressing Écoute. Never override OFF, or auto-monitor any live input.
+  monitorMediaPlayback(element: HTMLMediaElement): void {
+    this.assertActive();
+    const source = this.mediaElementSources.get(element);
+    if (!source || element.paused || element.muted || element.error || this.monitorEnabled || this.monitorOptOut
+      || document.hidden || this.pendingCaptures || this.context.state !== 'running') return;
+    const channels = [...this.channels.values()];
+    if (channels.some(ch => ch.source?.capture) || !channels.some(ch => ch.source?.node === source)) return;
+    this.setMonitorEnabled(true);
+  }
 
   setMonitorEnabled(enabled: boolean): void {
     this.assertActive();
-    // This WebView feeds the system sink. A headset listed by enumerateDevices
-    // is not proof that the sink actually uses it. Fail closed, not at low gain.
-    if (enabled && [...this.channels.values()].some(channel => channel.source?.capture)) {
-      throw new Error('Écoute locale bloquée : micro ou USB actif, sortie casque non vérifiée. Contrôlez le fichier REC après déconnexion.');
+    // Opening a capture cuts the return first. Once it is connected, the
+    // operator can deliberately listen to the protected mix (headphones).
+    if (enabled && (this.pendingCaptures || document.hidden || this.context.state !== 'running')) {
+      throw new Error('Écoute indisponible pendant la connexion ou en arrière-plan.');
     }
+    this.monitorOptOut = !enabled;
     this.monitorEnabled = enabled;
     const gain = this.monitorGain.gain;
     const time = this.context.currentTime;
@@ -484,12 +515,35 @@ export class AudioEngine {
     return this.readMeter(this.masterAnalyser);
   }
 
+  private createStereoTap(source: AudioNode): StereoTap {
+    const splitter = this.context.createChannelSplitter(2);
+    const left = this.context.createAnalyser();
+    const right = this.context.createAnalyser();
+    left.fftSize = right.fftSize = METER_FFT_SIZE;
+    source.connect(splitter);
+    splitter.connect(left, 0);
+    splitter.connect(right, 1);
+    return { splitter, left, right };
+  }
+
   /** Independent post-master stereo meters for the left and right PGM channels. */
   getMasterStereoMeters(): { left: AudioMeterReading; right: AudioMeterReading } {
     this.assertActive();
+    return { left: this.readMeter(this.masterMeters.left), right: this.readMeter(this.masterMeters.right) };
+  }
+
+  /** Post-return PCM, not proof of the Android volume or of acoustic output. */
+  getOutputSnapshot() {
+    this.assertActive();
+    const { destination, currentTime } = this.context;
+    const [track] = this.programDestination.stream.getAudioTracks();
     return {
-      left: this.readMeter(this.masterLeftAnalyser),
-      right: this.readMeter(this.masterRightAnalyser)
+      enabled: this.monitorEnabled, level: this.monitorLevel, gain: this.monitorGain.gain.value,
+      left: this.readMeter(this.monitorMeters.left), right: this.readMeter(this.monitorMeters.right),
+      destinationChannels: destination.channelCount, currentTime,
+      outputTime: this.context.getOutputTimestamp?.().contextTime,
+      limiter: 'port' in this.limiter ? 'worklet' : 'fallback',
+      pgmTrack: track && { enabled: track.enabled, muted: track.muted, readyState: track.readyState }
     };
   }
 
@@ -503,6 +557,7 @@ export class AudioEngine {
     this.context.removeEventListener('sinkchange', this.cutMonitor);
     navigator.mediaDevices?.removeEventListener('devicechange', this.cutMonitor);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    document.removeEventListener('click', this.resumeIfInterrupted, true);
     this.releaseIsoOutputs();
 
     for (const channel of this.channels.values()) {
@@ -525,9 +580,11 @@ export class AudioEngine {
     if ('port' in this.limiter) this.limiter.port.close();
     this.monitorGain.disconnect();
     this.masterAnalyser.disconnect();
-    this.masterSplitter.disconnect();
-    this.masterLeftAnalyser.disconnect();
-    this.masterRightAnalyser.disconnect();
+    for (const tap of [this.masterMeters, this.monitorMeters]) {
+      tap.splitter.disconnect();
+      tap.left.disconnect();
+      tap.right.disconnect();
+    }
     this.programDestination.stream.getTracks().forEach((track) => track.stop());
 
     if (this.ownsContext && this.context.state !== 'closed') {

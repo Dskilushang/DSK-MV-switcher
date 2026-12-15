@@ -14,7 +14,7 @@ on:
         default: 'off'
 
 env:
-  TRIAL_APK: DSK-MV-Audio-P0-v04.apk
+  TRIAL_APK: DSK-MV-Audio-P0-v05.apk
 
 jobs:
   android-p0:
@@ -129,7 +129,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DSK_AUDIO_P0: ${{ inputs.android_p0 == 'audio-p0' && 'v04' || '' }}
+      DSK_AUDIO_P0: ${{ inputs.android_p0 == 'audio-p0' && 'v05' || '' }}
     outputs:
       apk_id: ${{ steps.trial.outputs.artifact-id }}
       apk_url: ${{ steps.trial.outputs.artifact-url }}
@@ -291,8 +291,8 @@ jobs:
           zipalign -c -p 4 "$TRIAL_APK"
           apksigner verify --verbose --print-certs "$TRIAL_APK" 2>&1 | tee preuves/signature.txt
           aapt dump badging "$TRIAL_APK" > preuves/manifest.txt
-          grep -F "package: name='com.dskmv.app.audiop0v04' versionCode='4' versionName='1.0-test-cam8-audio-p0.4'" preuves/manifest.txt
-          grep -F "application-label:'DSK-MV Audio P0 v04'" preuves/manifest.txt
+          grep -F "package: name='com.dskmv.app.audiop0v05' versionCode='5' versionName='1.0-test-cam8-audio-p0.5'" preuves/manifest.txt
+          grep -F "application-label:'DSK-MV Audio P0 v05'" preuves/manifest.txt
           for perm in CAMERA RECORD_AUDIO MODIFY_AUDIO_SETTINGS; do
             grep -F "uses-permission: name='android.permission.$perm'" preuves/manifest.txt
           done
@@ -307,7 +307,7 @@ jobs:
         if: env.DSK_AUDIO_P0 != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: DSK-MV-Audio-P0-v04
+          name: DSK-MV-Audio-P0-v05
           path: ${{ env.TRIAL_APK }}
           if-no-files-found: error
           compression-level: 0
@@ -317,7 +317,7 @@ jobs:
         if: env.DSK_AUDIO_P0 != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: DSK-MV-Compilation-Audio-P0-v04
+          name: DSK-MV-Compilation-Audio-P0-v05
           path: preuves/
           if-no-files-found: error
           retention-days: 90
@@ -377,7 +377,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   mesures-audio:
-    name: Recompiler le web et tester les enregistrements sur Chrome et Android 14
+    name: Vérifier le web, les REC et la sortie Android 14 avec et sans REC
     if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'audio-p0'
     needs: build
     runs-on: ubuntu-24.04
@@ -394,7 +394,7 @@ jobs:
           node-version: 20
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: DSK-MV-Audio-P0-v04
+          name: DSK-MV-Audio-P0-v05
       - name: Recompiler les sources du même SHA sur un second runner et comparer chaque octet
         shell: bash
         env:
@@ -429,7 +429,7 @@ jobs:
       - name: Décoder et vérifier les WebM de Chrome
         run: python3 tests/audio-p0/analyse.py "$RUNNER_TEMP/recordings" "$RUNNER_TEMP/results/browser"
 
-      - name: Android 14 · micro virtuel, WebView, MediaStore et retour système isolé
+      - name: Android 14 · micro virtuel, WebView, MediaStore et sortie système avec et sans REC
         id: emulator
         if: ${{ !cancelled() && (steps.browser.outcome == 'success' || steps.browser.outcome == 'failure') }}
         run: bash tests/audio-p0/emulator.sh
@@ -442,7 +442,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: DSK-MV-Mesures-Audio-P0-v04
+          name: DSK-MV-Mesures-Audio-P0-v05
           path: ${{ runner.temp }}/results/
           if-no-files-found: warn
           retention-days: 90

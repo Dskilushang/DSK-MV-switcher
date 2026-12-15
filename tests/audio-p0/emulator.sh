@@ -42,7 +42,7 @@ pactl set-sink-mute regie 0
 emulator_cmd=(xvfb-run -a -s '-screen 0 1920x1200x24' emulator -allow-host-audio -debug audio -memory 4096 -cores 4)
 source tests/android/boot-avd.sh
 adb install -g "$TRIAL_APK"
-installed=$(adb shell pm path com.dskmv.app.audiop0v04 | tr -d '\r')
+installed=$(adb shell pm path com.dskmv.app.audiop0v05 | tr -d '\r')
 [[ "$installed" == package:/data/app/*/base.apk ]]
 adb pull "${installed#package:}" "$out/installed.apk"
 cmp "$TRIAL_APK" "$out/installed.apk"
@@ -51,7 +51,7 @@ echo "::notice title=APK relu sur Android 14::$(sha256sum "$out/installed.apk" |
 grep -Ei 'audio driver|PA context|pulse|audio backend' "$stage_log" | tail -15 > "$results/backend.txt" || true
 cat "$results/backend.txt"
 adb shell dumpsys webviewupdate > "$out/view.txt"
-echo "::notice title=Installation Android 14::$(grep 'Current WebView package' "$out/view.txt"); $(adb shell pm path com.dskmv.app.audiop0v04)"
+echo "::notice title=Installation Android 14::$(grep 'Current WebView package' "$out/view.txt"); $(adb shell pm path com.dskmv.app.audiop0v05)"
 # As for the process matrix, let Play Services finish the first boot.
 sleep 120
 adb emu avd hostmicon

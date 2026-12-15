@@ -13,10 +13,10 @@ import subprocess
 import zipfile
 
 
-APP = 'com.dskmv.app.audiop0v04'
-LABEL = 'DSK-MV Audio P0 v04'
-CODE = 4
-VERSION = '1.0-test-cam8-audio-p0.4'
+APP = 'com.dskmv.app.audiop0v05'
+LABEL = 'DSK-MV Audio P0 v05'
+CODE = 5
+VERSION = '1.0-test-cam8-audio-p0.5'
 DIST = Path('dist')
 LIMITER = Path('src/audio/peakLimiter.js')
 
@@ -58,7 +58,7 @@ def receipt(run):
 
 
 def prepare():
-    require(os.environ.get('DSK_AUDIO_P0') == 'v04', 'Variante de test non sélectionnée')
+    require(os.environ.get('DSK_AUDIO_P0') == 'v05', 'Variante de test non sélectionnée')
     project = Path('android/app')
     gradle = project / 'build.gradle'
     text = gradle.read_text()

@@ -55,9 +55,11 @@ def reduce_rate(x):
     return x[:len(x) // 6 * 6].reshape(-1, 6, 2).mean(axis=1)
 
 
-def match(rec, source):
-    """Search a recording for each 250ms REC block, independently of start time."""
-    width = 2000  # 8 kHz
+def match(rec, source, *, sink=False):
+    """Search the reference independently of start time. Never scale the PCM."""
+    # 250 ms for REC. The host sink runs on a different clock with QEMU drift;
+    # use shorter (80 ms) windows AND demand a sequence of consistent delays.
+    width = 640 if sink else 2000  # 8 kHz
     nfft = 1 << (len(source) + width).bit_length()
     spectrum = np.fft.rfft(source, n=nfft)
     cumulative = np.cumsum(np.r_[0., source ** 2])
@@ -66,22 +68,33 @@ def match(rec, source):
     # the orchestra: subtracting nearly equal cumulative energies is unstable.
     power_floor = width * 1e-8
     norms = np.sqrt(np.where(energy > power_floor, energy, np.inf))
-    rho, gains = [], []
+    rho, gains, delays = [], [], []
+    # Real output includes the monitor fader and Android device attenuation.
+    # Keep quiet output windows down to -100 dBFS, never match reference silence.
+    block_floor = width * 1e-10 if sink else power_floor
     for i in range(800, len(rec) - width - 800, width):
         block = rec[i:i + width]
-        if block @ block < power_floor:
+        if block @ block < block_floor:
             rho.append(0.)
             continue
         cross = np.fft.irfft(spectrum * np.conj(np.fft.rfft(block, n=nfft)), n=nfft)[:len(energy)]
         scores = cross / (norms * np.linalg.norm(block))
-        index = scores.argmax()
+        index = int(scores.argmax())
         rho.append(scores[index])
+        if sink and scores[index] >= 0.6:
+            delays.append(index - i)
         if scores[index] >= 0.7:
             gains.append(db(np.linalg.norm(block) / norms[index]))
-    if max(rho) > 1.00001:
-        raise ValueError('Corrélation hors limites')
-    return {'median': round(float(np.median(rho)), 3), 'best': round(float(max(rho)), 3),
-            'gainDb': round(float(np.median(gains)), 2) if gains else None}
+    if not rho or max(rho) > 1.00001:
+        raise ValueError('Pas de fenêtre exploitable ou corrélation hors limites')
+    result = {'median': round(float(np.median(rho)), 3), 'best': round(float(max(rho)), 3),
+              'gainDb': round(float(np.median(gains)), 2) if gains else None}
+    if sink:
+        # Count only peaks whose source position advances with playback
+        # (range of offsets <= 150 ms). One isolated coincidence cannot pass.
+        result['windows'] = len(rho)
+        result['aligned'] = max((sum(d <= x <= d + 1200 for x in delays) for d in delays), default=0)
+    return result
 
 
 speech = reduce_rate(pcm(INPUT / 'speech.wav'))[:, 0]
@@ -93,6 +106,54 @@ results, failures = {}, []
 def check(condition, message):
     if not condition:
         failures.append(message)
+
+
+def measure_output(name, rec=None):
+    """The separate QEMU playback sink, never the one feeding the microphone."""
+    label = name if rec is not None else name + '-live'
+    path = OUT / f'{label}.raw'
+    raw = np.fromfile(path, dtype='<i2').reshape(-1, 2) / 32768.
+    if len(raw) < 2 * 48000:
+        raise ValueError(f'{label}: sortie système trop courte')
+    # Keep the untrimmed files and levels. Exclude only start/stop edges from
+    # recognition (first 500 ms and last 250 ms, same for OFF and ON).
+    centre = raw[24000:-12000]
+    level = rms(centre)
+    result = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+              'seconds': round(len(raw) / 48000, 3), 'rms': rms(raw), 'centre': level,
+              'peak': db(abs(raw).max(axis=0))}
+    if name == 'monitor-off':
+        check(max(level) < -95, f'{label}: signal malgré OFF ({level})')
+        return result
+    check(min(level) > -90, f'{label}: sortie silencieuse ({level})')
+    output = reduce_rate(centre)
+
+    def identify(side, source):
+        return match(output[:, side], source, sink=True)
+
+    def recognised(score):
+        return score['best'] > 0.7 and score['aligned'] >= 3
+
+    if rec is not None:
+        result['pgm'] = [identify(i, rec[:, i]) for i in range(2)]
+        check(all(map(recognised, result['pgm'])), f'{label}: sortie différente du REC L/R')
+    if name in ['cam1', 'mix', 'stereo']:
+        voice = [identify(i, speech) for i in range(2)]
+        result['voice'] = voice
+        check(recognised(voice[0]) and (name == 'stereo' or recognised(voice[1])),
+              f'{label}: voix absente de la sortie')
+    if name != 'cam1':
+        # Each take restarts the player. No search over distant movements of
+        # the orchestra to find unrelated, high-scoring notes.
+        ref = video if name == 'video' else strings[:12 * 8000]
+        music = [identify(i, ref.sum(axis=1) if name == 'stereo' else ref[:, i]) for i in range(2)]
+        result['media'] = music
+        check(recognised(music[1]) and (name == 'stereo' or recognised(music[0])),
+              f'{label}: MEDIA absent de la sortie')
+    if name == 'stereo':
+        check(voice[0]['aligned'] > voice[1]['aligned'] and music[1]['aligned'] > music[0]['aligned'],
+              'Sortie Android : séparation L/R non confirmée')
+    return result
 
 
 for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 'mix', 'stereo']:
@@ -148,18 +209,9 @@ for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 
         result['opusClock'] = clock
         check(clock.get('bypass') is False and clock.get('packets') == len(times), f'{name}: inventaire Opus')
         check(0 <= clock.get('maxShiftMs', -1) <= 30, f'{name}: décalage Opus absent ou excessif')
-        # A separate PulseAudio null sink, never the one feeding the microphone.
-        raw = np.fromfile(OUT / f'{name}.raw', dtype='<i2').reshape(-1, 2) / 32768.
-        check(len(raw) > 48000, f'{name}: retour système non mesuré')
-        result['sinkRms'] = rms(raw) if len(raw) else None
-        if len(raw) > 48000:
-            level = rms(raw[24000:-12000])
-            result['sinkCentre'] = level
-            if name == 'monitor-on':
-                result['sinkMusic'] = match(reduce_rate(raw[24000:-12000])[:, 0], strings[:, 0])
-                check(result['sinkMusic']['best'] > 0.6, 'orchestre non reconnu au retour')
-            check(min(level) > -75 if name == 'monitor-on' else max(level) < -65,
-                  f'{name}: écoute non confirmée ({level})')
+        result['sink'] = measure_output(name, rec)
+        if name in ['cam1', 'audio', 'mix']:
+            result['live'] = measure_output(name)
     print(f'::notice title=PCM {name}::{json.dumps(result)}', flush=True)
     results[name] = result
 

@@ -11,6 +11,7 @@ import DskPanel, { type DskLayer } from './DskPanel';
 import AudioMixerPanel, { type AudioMixerHandle } from './AudioMixerPanel';
 import SystemPanel from './SystemPanel';
 import { WebmOpusClock } from './audio/WebmOpusClock';
+import { mediaPlaybackState, prepareMediaFile } from './audio/mediaFile';
 import { createVideoFrameReader } from './video/videoFrames';
 import { CameraLanReceiver, type CameraReceiverStatus } from './video/CameraLanReceiver';
 import { connectObs, disconnectObs, getSceneList, getObsStreamActive, registerCallbacks, setProgramScene, startObsStream, stopObsStream, type ObsStatus } from './services/obsService';
@@ -71,20 +72,28 @@ export default function App() {
   const mediaVideoRef = useRef<HTMLVideoElement>(null);
   const mediaFileInputRef = useRef<HTMLInputElement>(null);
   const audioFileInputRef = useRef<HTMLInputElement>(null);
+  const mediaSelectionRef = useRef<AbortController | null>(null);
   const mediaActionRef = useRef<AbortController | null>(null);
   const mediaDisconnectedRef = useRef(false);
   const mediaDecodeCheckedRef = useRef(false);
 
-  useEffect(() => () => mediaActionRef.current?.abort(), []);
+  useEffect(() => () => {
+    mediaSelectionRef.current?.abort();
+    mediaActionRef.current?.abort();
+  }, []);
 
-  const handleMediaFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+  const handleMediaFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    event.target.value = '';
     mediaActionRef.current?.abort();
+    mediaSelectionRef.current?.abort();
+    const selection = new AbortController();
+    mediaSelectionRef.current = selection;
     mediaDisconnectedRef.current = false;
     mediaDecodeCheckedRef.current = false;
-    const nextUrl = URL.createObjectURL(file);
-    setMediaUrl(nextUrl);
+    mediaVideoRef.current?.pause();
+    setMediaUrl(null);
     // Indication pour l’interface, confirmée par les métadonnées du lecteur unique.
     setAudioOnly(file.type.startsWith('audio/'));
     setMediaFileName(file.name);
@@ -92,7 +101,20 @@ export default function App() {
     setMediaDuration(0);
     setIsMediaPlaying(false);
     setMediaAudioError('');
-    event.target.value = '';
+    try {
+      const source = await prepareMediaFile(file, selection.signal);
+      if (selection.signal.aborted) return;
+      recordDiagnostic('info', 'media', 'Source MEDIA préparée', {
+        bytes: source.size, type: source.type, snapshot: source !== file
+      });
+      setMediaUrl(URL.createObjectURL(source));
+    } catch (error) {
+      if (selection.signal.aborted) return;
+      disconnectMedia();
+      setMediaFileName('');
+      recordDiagnostic('error', 'media', 'Lecture du fichier MEDIA impossible', error);
+      setMediaAudioError('Fichier inaccessible. Rechargez une copie locale du fichier.');
+    }
   };
 
   const disconnectMedia = () => {
@@ -111,6 +133,7 @@ export default function App() {
   };
 
   const removeMediaFile = () => {
+    mediaSelectionRef.current?.abort();
     pauseMedia();
     disconnectMedia();
     recordDiagnostic('info', 'media', 'Média retiré');
@@ -152,13 +175,23 @@ export default function App() {
         video.muted = true;
       }
     }
-    if (!play) return;
+    if (!play) {
+      if (!video.paused) mixer.mediaPlaying();
+      return;
+    }
     try {
+      // play() alone can fire a play event on a failed pipeline with a frozen
+      // clock. Reload the same source and keep the single Web Audio patch.
+      if (video.error) {
+        mediaDecodeCheckedRef.current = false;
+        video.load();
+      }
       await video.play();
+      if (!action.signal.aborted && !video.muted) mixer.mediaPlaying();
     } catch (error) {
       if (action.signal.aborted || video.getAttribute('src') !== mediaUrl || (error instanceof DOMException && error.name === 'AbortError')) return;
       recordDiagnostic('error', 'media', 'Échec de lecture MEDIA', error);
-      setMediaAudioError(error instanceof Error ? error.message : 'Lecture impossible.');
+      if (!video.error) setMediaAudioError(error instanceof Error ? error.message : 'Lecture impossible.');
     }
   };
 
@@ -1299,8 +1332,14 @@ export default function App() {
               muted={mediaAudioRoutedChannel === null}
               onError={(event) => {
                 if (!mediaUrl) return;
-                recordDiagnostic('error', 'media', 'Erreur du lecteur MEDIA', { code: event.currentTarget.error?.code });
-                setMediaAudioError('Format ou codec non pris en charge par cet appareil.');
+                const player = event.currentTarget;
+                recordDiagnostic('error', 'media', 'Erreur du lecteur MEDIA', {
+                  ...mediaPlaybackState(player), pipeline: player.error?.message.match(/PIPELINE_ERROR_[A-Z_]+/)?.[0]
+                });
+                setIsMediaPlaying(false);
+                setMediaAudioError(player.error?.code === MediaError.MEDIA_ERR_NETWORK
+                  ? 'Lecture interrompue. Réessayez ou rechargez une copie locale du fichier.'
+                  : 'Lecture impossible. Vérifiez le fichier et son format.');
               }}
               onLoadedMetadata={({ currentTarget: video }) => {
                 setAudioOnly(video.videoWidth === 0);
@@ -1312,11 +1351,11 @@ export default function App() {
                 if (isMediaPanelOpen) setMediaCurrentTime(video.currentTime);
                 if (!mediaDecodeCheckedRef.current && !video.muted && video.currentTime >= 1) {
                   mediaDecodeCheckedRef.current = true;
-                  const decodedBytes = (video as HTMLVideoElement & { webkitAudioDecodedByteCount?: number }).webkitAudioDecodedByteCount;
-                  recordDiagnostic(decodedBytes === 0 ? 'warning' : 'info', 'media', 'Contrôle du décodage audio MEDIA', {
-                    channel: mediaAudioRoutedChannel, decodedBytes, audioOnly
+                  const state = mediaPlaybackState(video);
+                  recordDiagnostic(state.decodedBytes === 0 ? 'warning' : 'info', 'media', 'Contrôle du décodage audio MEDIA', {
+                    channel: mediaAudioRoutedChannel, ...state, audioOnly
                   });
-                  if (decodedBytes === 0) setMediaAudioError('Décodage audio non confirmé. Vérifiez la piste et le codec du fichier.');
+                  if (state.decodedBytes === 0) setMediaAudioError('Décodage audio non confirmé. Vérifiez la piste et le codec du fichier.');
                 }
               }}
               onPlay={() => {

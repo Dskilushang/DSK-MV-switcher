@@ -2,7 +2,7 @@
 
 [Diagnostic P0 et mesures](../../docs/diagnostic-android-p0.md) · [Incident #31](https://github.com/Dskilushang/DSK-MV-switcher/issues/31)
 
-> **Audio P0 v04 :** utiliser le [protocole et le paquet isolé](../../docs/audio-p0.md). La procédure historique ci-dessous documente la version de `main` analysée pour #31 ; ses noms de paquet et ses hypothèses de routage ne valent pas pour la v04.
+> **Audio P0 v05 :** utiliser le [protocole et le paquet isolé](../../docs/audio-p0.md). La procédure historique ci-dessous documente la version de `main` analysée pour #31 ; ses noms de paquet et ses hypothèses de routage ne valent pas pour la v05.
 
 ## Sur le téléphone concerné — prioritaire
 
