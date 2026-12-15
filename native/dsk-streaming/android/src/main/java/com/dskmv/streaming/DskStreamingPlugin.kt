@@ -434,7 +434,11 @@ class DskStreamingPlugin : Plugin() {
         }
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (DskStreamingService.isRunning) {
+                // Update the existing foreground service's active type mask.
+                // Do not request a second background FGS start after Activity.onStop.
+                context.startService(intent)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
