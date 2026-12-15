@@ -8,7 +8,7 @@ import {
 import { EmptyMonitor, SourceTile, StudioHeader, ToolTabs, type Workspace } from './StudioControls';
 import TBar from './TBar';
 import DskPanel, { type DskLayer } from './DskPanel';
-import AudioMixerPanel, { type MediaAudioRoute } from './AudioMixerPanel';
+import AudioMixerPanel, { type AudioMixerHandle } from './AudioMixerPanel';
 import SystemPanel from './SystemPanel';
 import { createVideoFrameReader } from './video/videoFrames';
 import { CameraLanReceiver, type CameraReceiverStatus } from './video/CameraLanReceiver';
@@ -47,8 +47,8 @@ export default function App() {
   const [liveMessage, setLiveMessage] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [recordingMessage, setRecordingMessage] = useState('');
-  const [programAudioStream, setProgramAudioStream] = useState<MediaStream | null>(null);
-  const [connectedAudioInputs, setConnectedAudioInputs] = useState(0);
+  const mixerRef = useRef<AudioMixerHandle>(null);
+  const [cameraAudioError, setCameraAudioError] = useState('');
 
   // Une seule destination de navigation. Les sources, le canvas et le mixeur
   // gardent leur identité DOM quand on change d’espace.
@@ -66,22 +66,22 @@ export default function App() {
   const [isMediaPlaying, setIsMediaPlaying] = useState(false);
   const [mediaAudioChannel, setMediaAudioChannel] = useState(8);
   const [mediaAudioRoutedChannel, setMediaAudioRoutedChannel] = useState<number | null>(null);
-  const [isMediaAudioRouteReady, setIsMediaAudioRouteReady] = useState(false);
   const [mediaAudioError, setMediaAudioError] = useState('');
   const mediaVideoRef = useRef<HTMLVideoElement>(null);
   const mediaFileInputRef = useRef<HTMLInputElement>(null);
   const audioFileInputRef = useRef<HTMLInputElement>(null);
-  const mediaAudioRouteRef = useRef<MediaAudioRoute | null>(null);
+  const mediaActionRef = useRef<AbortController | null>(null);
+  const mediaDisconnectedRef = useRef(false);
+  const mediaDecodeCheckedRef = useRef(false);
 
-  const handleMediaAudioRouteReady = useCallback((route: MediaAudioRoute | null) => {
-    mediaAudioRouteRef.current = route;
-    setIsMediaAudioRouteReady(!!route);
-    if (!route) setMediaAudioRoutedChannel(null);
-  }, []);
+  useEffect(() => () => mediaActionRef.current?.abort(), []);
 
   const handleMediaFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    mediaActionRef.current?.abort();
+    mediaDisconnectedRef.current = false;
+    mediaDecodeCheckedRef.current = false;
     const nextUrl = URL.createObjectURL(file);
     setMediaUrl(nextUrl);
     // Indication pour l’interface, confirmée par les métadonnées du lecteur unique.
@@ -94,13 +94,24 @@ export default function App() {
     event.target.value = '';
   };
 
-  const removeMediaFile = () => {
+  const disconnectMedia = () => {
+    mediaActionRef.current?.abort();
+    mediaDisconnectedRef.current = true;
     const video = mediaVideoRef.current;
-    video?.pause();
-    if (mediaAudioRoutedChannel !== null) {
-      mediaAudioRouteRef.current?.disconnect(mediaAudioRoutedChannel);
-      setMediaAudioRoutedChannel(null);
-    }
+    if (video) video.muted = true;
+    mixerRef.current?.disconnectMedia();
+    setMediaAudioRoutedChannel(null);
+    setMediaAudioError('Routage audio déconnecté.');
+  };
+
+  const pauseMedia = () => {
+    mediaActionRef.current?.abort();
+    mediaVideoRef.current?.pause();
+  };
+
+  const removeMediaFile = () => {
+    pauseMedia();
+    disconnectMedia();
     recordDiagnostic('info', 'media', 'Média retiré');
     setMediaUrl(null);
     setMediaAudioError('');
@@ -110,40 +121,43 @@ export default function App() {
     setIsMediaPlaying(false);
   };
 
-  const playMedia = async () => {
+  const startMedia = async (command: 'play' | 'route') => {
+    const play = command === 'play';
     const video = mediaVideoRef.current;
-    if (!video || !mediaUrl) return;
+    const mixer = mixerRef.current;
+    if (!video || !mediaUrl || !mixer) return;
+    mediaActionRef.current?.abort();
+    const action = new AbortController();
+    mediaActionRef.current = action;
+    // LECTURE routes the file, not the preview. A user's explicit disconnect
+    // persists across pause/replay until ROUTER AUDIO or a new file.
+    if (!play || !mediaDisconnectedRef.current) {
+      try {
+        const target = play ? mediaAudioRoutedChannel ?? mediaAudioChannel : mediaAudioChannel;
+        const channel = await mixer.connectMedia(target, video, play && mediaAudioRoutedChannel === null, action.signal);
+        if (channel === null || action.signal.aborted) return;
+        mediaDisconnectedRef.current = false;
+        // Only unmute after MediaElementSource has taken ownership of the sink.
+        video.muted = false;
+        setMediaAudioChannel(channel);
+        setMediaAudioRoutedChannel(channel);
+        setMediaAudioError('');
+      } catch (error) {
+        if (action.signal.aborted) return;
+        const reason = error instanceof Error ? error.message : 'Routage audio MEDIA impossible.';
+        recordDiagnostic('warning', 'media', 'Routage MEDIA refusé', { reason, previous: mediaAudioRoutedChannel });
+        setMediaAudioError(mediaAudioRoutedChannel === null ? `MEDIA sans son. ${reason}` : `${reason} CH ${mediaAudioRoutedChannel} conservé.`);
+        if (!play || audioOnly) return;
+        video.muted = true;
+      }
+    }
+    if (!play) return;
     try {
       await video.play();
     } catch (error) {
-      // Removing/replacing a source or pressing PAUSE can abort a pending play().
-      if (video.getAttribute('src') !== mediaUrl || (error instanceof DOMException && error.name === 'AbortError')) return;
+      if (action.signal.aborted || video.getAttribute('src') !== mediaUrl || (error instanceof DOMException && error.name === 'AbortError')) return;
       recordDiagnostic('error', 'media', 'Échec de lecture MEDIA', error);
       setMediaAudioError(error instanceof Error ? error.message : 'Lecture impossible.');
-    }
-  };
-
-  const routeMediaAudio = () => {
-    const video = mediaVideoRef.current;
-    const route = mediaAudioRouteRef.current;
-    if (!video || !mediaUrl) {
-      setMediaAudioError('Chargez d’abord un fichier audio ou vidéo.');
-      return;
-    }
-    if (!route) {
-      setMediaAudioError('Activez d’abord le moteur dans le mixeur AUDIO.');
-      return;
-    }
-    try {
-      if (mediaAudioRoutedChannel !== null && mediaAudioRoutedChannel !== mediaAudioChannel) {
-        route.disconnect(mediaAudioRoutedChannel);
-        setMediaAudioRoutedChannel(null);
-      }
-      route.connect(mediaAudioChannel, video);
-      setMediaAudioRoutedChannel(mediaAudioChannel);
-      setMediaAudioError(`Audio MEDIA routé vers CH ${mediaAudioChannel}.`);
-    } catch (error) {
-      setMediaAudioError(error instanceof Error ? error.message : 'Routage audio MEDIA impossible.');
     }
   };
 
@@ -270,6 +284,7 @@ export default function App() {
   const programCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewMonitorRef = useRef<HTMLVideoElement>(null);
   const [isProgramViewOpen, setIsProgramViewOpen] = useState(false);
+  const preparingRecordingRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingVideoStreamRef = useRef<MediaStream | null>(null);
   const recordedChunks = useRef<Blob[]>([]);
@@ -372,6 +387,7 @@ export default function App() {
 
   const releaseCamera = useCallback(() => {
     cameraSession.current?.abort();
+    setCameraAudioError('');
     cameraSession.current = null;
   }, []);
   useEffect(() => releaseCamera, [releaseCamera]);
@@ -425,6 +441,9 @@ export default function App() {
       });
       setCameraStream(stream);
       setCameraStatus('active');
+      // Autorisations successives dans la WebView : un refus du micro ne doit
+      // ni annuler la vidéo ni envoyer le son dans le lecteur de prévisualisation.
+      mixerRef.current?.connectCameraMic(signal);
     } catch (err) {
       if (signal.aborted) return;
       releaseCamera();
@@ -880,7 +899,7 @@ export default function App() {
     }
 
     // Android peut encore préparer le fichier après le premier appui.
-    if (recordingVideoStreamRef.current || mediaRecorderRef.current) return;
+    if (preparingRecordingRef.current || recordingVideoStreamRef.current || mediaRecorderRef.current) return;
     const canvas = programCanvasRef.current;
     if (!canvas) {
       setRecordingMessage('Canvas PGM indisponible.');
@@ -892,23 +911,24 @@ export default function App() {
     }
 
     const isAndroidNative = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
-    const availableAudioTracks = programAudioStream?.getAudioTracks() ?? [];
-    const audioTracks = availableAudioTracks.filter((track) =>
-      track.readyState === 'live' && track.enabled && !track.muted
-    );
-    if (connectedAudioInputs > 0 && audioTracks.length === 0) {
-      recordDiagnostic('error', 'recording', 'REC refusé : entrées audio déclarées mais piste PGM indisponible', {
-        connectedAudioInputs,
-        availableTracks: availableAudioTracks.map((track) => ({
-          label: track.label, enabled: track.enabled, muted: track.muted, readyState: track.readyState
-        }))
-      });
-      setRecordingMessage('REC annulé : aucune piste audio PGM active. Vérifiez le mixeur audio.');
-      return;
-    }
-
     let nativeSaveStarted = false;
+    preparingRecordingRef.current = true;
     try {
+      // MediaRecorder cannot add an audio track after start(). Always attach
+      // the same PGM, even if its first input arrives during the recording.
+      const program = await mixerRef.current?.prepareRecording();
+      if (!program || programCanvasRef.current !== canvas) throw new Error('Mixeur PGM indisponible.');
+      const connectedAudioInputs = program.connectedInputs;
+      const availableAudioTracks = program.stream.getAudioTracks();
+      const audioTracks = availableAudioTracks.filter(track => track.readyState === 'live' && track.enabled && !track.muted);
+      if (audioTracks.length !== 1) {
+        recordDiagnostic('error', 'recording', 'REC refusé : piste PGM indisponible', {
+          connectedAudioInputs,
+          availableTracks: availableAudioTracks.map(({ enabled, muted, readyState }) => ({ enabled, muted, readyState }))
+        });
+        throw new Error('REC annulé : vérifiez la piste audio PGM dans AUDIO.');
+      }
+
       const capture = canvas.captureStream(PROGRAM_FPS);
       recordingVideoStreamRef.current = capture;
       const videoTracks = capture.getVideoTracks().filter((track) => track.readyState === 'live');
@@ -923,6 +943,7 @@ export default function App() {
           settings: track.getSettings()
         })),
         selectedAudioTrackCount: audioTracks.length,
+        masterSignalAtStart: program.signalDetected,
         videoTracks: videoTracks.map((track) => ({
           readyState: track.readyState, settings: track.getSettings()
         }))
@@ -960,6 +981,7 @@ export default function App() {
       if (recordingVideoStreamRef.current !== capture || !capture.active) {
         throw new Error('Capture PGM interrompue avant le démarrage REC.');
       }
+      if (audioTracks[0].readyState !== 'live') throw new Error('Piste audio PGM interrompue avant le démarrage REC.');
       mediaRecorderRef.current = recorder;
       videoTracks.forEach((track) => track.addEventListener('ended', () => {
         if (recordingVideoStreamRef.current !== capture || recorder.state === 'inactive') return;
@@ -1010,7 +1032,13 @@ export default function App() {
         }
       };
 
+      const onProgramEnded = () => {
+        if (recorder.state === 'inactive') return;
+        recordDiagnostic('error', 'recording', 'Piste audio PGM interrompue : sauvegarde du segment REC');
+        recorder.stop();
+      };
       recorder.onstop = () => {
+        audioTracks[0].removeEventListener('ended', onProgramEnded);
         releaseRecordingVideo();
         void (async () => {
           let saved = false;
@@ -1066,10 +1094,11 @@ export default function App() {
       };
 
       recorder.start(1000);
+      audioTracks[0].addEventListener('ended', onProgramEnded);
       setIsRecording(true);
-      setRecordingMessage(audioTracks.length
-        ? 'REC en cours · PGM vidéo + piste audio active.'
-        : 'REC en cours · vidéo seule, aucune entrée audio connectée.');
+      setRecordingMessage(program.signalDetected
+        ? 'REC en cours · signal PGM détecté au démarrage.'
+        : 'REC en cours · aucun signal PGM détecté au démarrage.');
       recordDiagnostic('info', 'recording', 'MediaRecorder démarré', {
         mimeType: recorder.mimeType, state: recorder.state, audioTrackCount: audioTracks.length,
         nativeSave: isAndroidNative
@@ -1087,6 +1116,8 @@ export default function App() {
       setIsRecording(false);
       setRecordingMessage(message);
       recordDiagnostic('error', 'recording', 'Démarrage REC impossible', { message });
+    } finally {
+      preparingRecordingRef.current = false;
     }
   };
 
@@ -1272,7 +1303,16 @@ export default function App() {
                 recordDiagnostic('info', 'media', 'Média chargé', { width: video.videoWidth, height: video.videoHeight });
               }}
               onTimeUpdate={(event) => {
-                if (isMediaPanelOpen) setMediaCurrentTime(event.currentTarget.currentTime);
+                const video = event.currentTarget;
+                if (isMediaPanelOpen) setMediaCurrentTime(video.currentTime);
+                if (!mediaDecodeCheckedRef.current && !video.muted && video.currentTime >= 1) {
+                  mediaDecodeCheckedRef.current = true;
+                  const decodedBytes = (video as HTMLVideoElement & { webkitAudioDecodedByteCount?: number }).webkitAudioDecodedByteCount;
+                  recordDiagnostic(decodedBytes === 0 ? 'warning' : 'info', 'media', 'Contrôle du décodage audio MEDIA', {
+                    channel: mediaAudioRoutedChannel, decodedBytes, audioOnly
+                  });
+                  if (decodedBytes === 0) setMediaAudioError('Décodage audio non confirmé. Vérifiez la piste et le codec du fichier.');
+                }
               }}
               onPlay={() => {
                 recordDiagnostic('info', 'media', 'Lecture MEDIA', { loop: mediaLoop, channel: mediaAudioRoutedChannel });
@@ -1310,7 +1350,7 @@ export default function App() {
               return (
                 <SourceTile key={channel} name={sourceLabel(channel)} icon={local ? <Camera /> : <Wifi />}
                   actionIcon={<ActionIcon aria-hidden="true" />}
-                  description={status === 'error' ? 'Erreur de liaison' : local ? 'Caméra locale' : waiting ? 'En attente' : 'Caméra distante'}
+                  description={status === 'error' ? 'Erreur de liaison' : local ? 'Caméra locale + micro sur CH 1' : waiting ? 'En attente' : 'Caméra distante'}
                   program={programChannel === channel} preview={previewChannel === channel} locked={!canSwitch}
                   onPreview={() => setPreviewChannel(channel)} action={action} connected={!!stream} busy={busy}
                   onAction={() => {
@@ -1331,9 +1371,10 @@ export default function App() {
               program={programChannel === MEDIA_ID} preview={previewChannel === MEDIA_ID} locked={!canSwitch || !mediaUrl || audioOnly}
               onPreview={() => setPreviewChannel(MEDIA_ID)} action={mediaUrl ? 'Lecteur' : 'Charger'} onAction={() => selectWorkspace('media')} />
           </div>
-          {(cameraError || remoteError) && (
+          {(cameraError || cameraAudioError || remoteError) && (
             <div className="source-error" role="alert">
               {cameraError && <p>{cameraError}</p>}
+              {cameraAudioError && <p>{cameraAudioError}</p>}
               {remoteError && <p>{remoteError}</p>}
             </div>
           )}
@@ -1370,11 +1411,11 @@ export default function App() {
         </section>
 
         <AudioMixerPanel
+          ref={mixerRef}
+          onCameraAudioError={setCameraAudioError}
           open={isAudioPanelOpen}
           onClose={() => selectWorkspace('video')}
-          onProgramStreamChange={setProgramAudioStream}
-          onConnectedInputsChange={setConnectedAudioInputs}
-          onMediaAudioRouteReady={handleMediaAudioRouteReady}
+          recording={isRecording}
         />
 
         {isMediaPanelOpen && <>
@@ -1398,13 +1439,13 @@ export default function App() {
                     setMediaCurrentTime(nextTime);
                   }} />
                 <div className="playback-row">
-                  <button className="action primary" onClick={() => void playMedia()} disabled={!mediaUrl}>
+                  <button className="action primary" onClick={() => void startMedia('play')} disabled={!mediaUrl}>
                     <Play />{isMediaPlaying ? 'EN COURS' : 'LECTURE'}
                   </button>
-                  <button className="action" aria-label="PAUSE" title="Pause" onClick={() => mediaVideoRef.current?.pause()} disabled={!mediaUrl}><Pause /></button>
+                  <button className="action" aria-label="PAUSE" title="Pause" onClick={pauseMedia} disabled={!mediaUrl}><Pause /></button>
                   <button className="action" aria-label="STOP" title="Stop" disabled={!mediaUrl} onClick={() => {
                     const video = mediaVideoRef.current;
-                    if (video) { video.pause(); video.currentTime = 0; setMediaCurrentTime(0); }
+                    if (video) { pauseMedia(); video.currentTime = 0; setMediaCurrentTime(0); }
                   }}><Square /></button>
                   <button className="action" aria-pressed={mediaLoop} disabled={!mediaUrl} onClick={() => setMediaLoop(value => !value)}>
                     <Repeat2 />BOUCLE {mediaLoop ? 'ON' : 'OFF'}
@@ -1421,17 +1462,12 @@ export default function App() {
                   <select aria-label="Canal audio Media" value={mediaAudioChannel} onChange={event => setMediaAudioChannel(Number(event.target.value))}>
                     {[1,2,3,4,5,6,7,8].map(channel => <option key={channel} value={channel}>CH {channel}</option>)}
                   </select>
-                  <button className="action" onClick={routeMediaAudio} disabled={!mediaUrl || !isMediaAudioRouteReady}>ROUTER AUDIO</button>
-                  <button className="action" onClick={() => {
-                    if (mediaAudioRoutedChannel !== null) mediaAudioRouteRef.current?.disconnect(mediaAudioRoutedChannel);
-                    setMediaAudioRoutedChannel(null);
-                    setMediaAudioError('Routage audio déconnecté.');
-                  }} disabled={mediaAudioRoutedChannel === null}>DÉCONNECTER</button>
+                  <button className="action" onClick={() => void startMedia('route')} disabled={!mediaUrl}>ROUTER AUDIO</button>
+                  <button className="action" onClick={disconnectMedia} disabled={mediaAudioRoutedChannel === null}>DÉCONNECTER</button>
                 </div>
-                {mediaAudioError && <p role="status" className="text-amber-300">{mediaAudioError}</p>}
-                {!isMediaAudioRouteReady ? (
-                  <button className="inline-link" onClick={() => selectWorkspace('audio')}>Activer le moteur dans le mixeur <ChevronRight /></button>
-                ) : !mediaAudioError && <p>Choisissez une tranche libre. Sans routage, le fichier reste muet.</p>}
+                {mediaAudioError ? <p role="status" className="text-amber-300">{mediaAudioError}</p> : (
+                  <p>{mediaAudioRoutedChannel === null ? 'Lecture : affectation automatique à une tranche libre.' : 'Niveau et écoute dans AUDIO.'}</p>
+                )}
               </div>
               {audioOnly && mediaUrl ? (
                 <p>Fichier audio seul · utilisez le mixeur pour l’écoute et le niveau.</p>
