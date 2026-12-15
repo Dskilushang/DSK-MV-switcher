@@ -10,7 +10,7 @@ on:
       android_p0:
         description: 'Essai isolé Audio P0 (audio-p0) ou diagnostic des processus Android 14'
         type: choice
-        options: ['off', 'matrix', 'renderer-control', 'audio-p0', 'rapport-v05']
+        options: ['off', 'matrix', 'renderer-control', 'audio-p0', 'verification-v05']
         default: 'off'
 
 env:
@@ -49,7 +49,7 @@ jobs:
           retention-days: 14
 
   build-camera-companion:
-    if: inputs.android_p0 != 'audio-p0' && inputs.android_p0 != 'rapport-v05'
+    if: inputs.android_p0 != 'audio-p0' && inputs.android_p0 != 'verification-v05'
     name: Build DSK Camera Android
     runs-on: ubuntu-latest
     defaults:
@@ -125,7 +125,7 @@ jobs:
           name: dsk-camera-android-debug
           path: camera-companion/android/app/build/outputs/apk/debug/app-debug.apk
   build:
-    if: inputs.android_p0 != 'rapport-v05'
+    if: inputs.android_p0 != 'verification-v05'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -454,11 +454,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-  rapport-v05:
-    name: 'Relire les archives v05 et comparer les signaux sur une machine indépendante'
-    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'rapport-v05' && github.repository == 'Dskilushang/DSK-MV-switcher' && github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
+  verification-v05:
+    name: 'Audio v05 · avant, pendant et après REC sur le même APK'
+    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'verification-v05' && github.repository == 'Dskilushang/DSK-MV-switcher' && github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
     runs-on: ubuntu-24.04
-    timeout-minutes: 14
+    timeout-minutes: 22
+    outputs:
+      id: ${{ steps.data.outputs.artifact-id }}
+      sha: ${{ steps.data.outputs.artifact-digest }}
+      link: ${{ steps.data.outputs.artifact-url }}
     permissions:
       actions: read
       contents: read
@@ -466,60 +470,104 @@ jobs:
     env:
       TESTED_COMMIT: b7a60ea7438f24f91286b0a2292bd2924ffb850a
       TESTED_RUN: '49558840847'
-      BENCH_RUN: '49649436109'
-      BENCH_SHA: 22dbdf605f47b66baaa0235830dabb9460e3d127
-      BENCH_ID: '16929679837'
-      BENCH_ZIP: f15b39769dec8bbd2653651d00440c9c11f5d45259906506df63cc258e59cae0
-      OPENBLAS_NUM_THREADS: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Isoler le diagnostic du premier essai de relecture du ZIP
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY'
-          import subprocess as s, os, re, io, zipfile
-          path = 'repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/'
-          for endpoint in ['jobs/152917842330/logs','runs/49649436109/logs']:
-              proc=s.run(['gh','api',path+endpoint],capture_output=True)
-              if proc.returncode:
-                  status = re.findall(r'HTTP [45][0-9]{2}', proc.stderr.decode('utf8',errors='replace'))
-                  print(f'::notice title=Journal de service::Lecture de {endpoint} indisponible, code={proc.returncode} HTTP={status}')
-                  continue
-              content=proc.stdout
-              if zipfile.is_zipfile(io.BytesIO(content)):
-                  z=zipfile.ZipFile(io.BytesIO(content))
-                  content=b'\n'.join(z.read(n) for n in z.namelist() if n.endswith('.txt'))
-              lines=content.decode('utf8', errors='replace').splitlines()
-              picked=[]
-              for x in lines:
-                  if not re.search('FAILED|traces.zip: |gh: |sha256sum:|HTTP [45]|No such file|unzip:|missing|No zipfiles|cannot find|fatal:|not a git|error reading|.txt: OK', x, re.I): continue
-                  if re.search(r'token|secret|key|https?://|credential|##\[command\]|\.py:|--',x,re.I): continue
-                  picked.append(x[:205])
-              print('::notice title=Journal initial::'+' / '.join(picked[-8:])[:1700])
-              if picked: break
-          PY
-      - name: Réacquérir le ZIP du banc, celui des mesures initiales et le reçu de compilation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/review.log"
-          trap 'echo "::error title=Réacquisition::$(tail -c 950 "$log" | grep -ivE "http[s]?://|token|secret|credential" | tr "\n" " ")"' ERR
-          bash tests/audio-p0/review.sh 2>&1 | tee "$log"
-      - name: Comparer les signatures du binaire testé avec le build
+      - name: Vérifier Git, le ZIP d’origine, la provenance, la signature et le reçu
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tests/audio-p0/check-release.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 20
+      - name: Préparer le microphone virtuel et les références publiques
+        run: |
+          npm ci --ignore-scripts
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y ffmpeg pulseaudio pulseaudio-utils xvfb xauth
+          python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
+          export PYTHONPATH="$RUNNER_TEMP/python"
+          echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
+          python3 tests/audio-p0/fixtures.py "$RUNNER_TEMP/recordings"
+          python3 tests/audio-p0/tone.py "$RUNNER_TEMP/recordings"
+          dest="$RUNNER_TEMP/results"
+          mkdir -p "$dest/inputs" "$dest/protocol"
+          cp "$RUNNER_TEMP/recordings/"{speech.wav,strings.ogg} "$dest/inputs/"
+          cp tests/audio-p0/{SOURCES.md,check-release.sh,record.mjs,emulator.sh,phases.mjs,levels.py,tone.py,fixtures.py} "$dest/protocol/"
+          (cd "$RUNNER_TEMP/recordings" && sha256sum speech.wav strings.ogg tone.wav) > "$dest/proof/inputs.sha256"
+          printf 'runner=%s\nprotocol=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$dest/proof/audit.txt"
+      - name: Android 14 · acquisition sur 2 bus séparés, sans recompilation
+        shell: bash
+        run: |
+          set -o pipefail
+          bash tests/audio-p0/emulator.sh phases 2>&1 | tee "$RUNNER_TEMP/results/bench.log"
+          cmp <(cut -d' ' -f1 "$RUNNER_TEMP/results/proof/APK.sha256") "$RUNNER_TEMP/results/android/installed.sha256"
+      - name: Calculer RMS et crêtes sur les 19 fenêtres et relire les 4 prises
+        run: python3 tests/audio-p0/levels.py "$RUNNER_TEMP/results/android"
+      - name: Empreintes des traces disponibles
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/results"
+          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+      - name: Journaux, références, PCM bruts et WebM de MediaStore
+        if: always()
+        id: data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DSK-MV-v05-Avant-Pendant-Apres-REC
+          path: ${{ runner.temp }}/results/
+          retention-days: 90
+          if-no-files-found: error
+
+  verifier-zip-v05:
+    needs: verification-v05
+    name: Relire les ZIP après publication et identifier les sources et les horodatages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    permissions:
+      actions: read
+      contents: read
+    env:
+      TESTED_RUN: '49558840847'
+      BENCH_RUN: ${{ github.run_id }}
+      BENCH_SHA: ${{ github.sha }}
+      BENCH_ID: ${{ needs.verification-v05.outputs.id }}
+      BENCH_ZIP: ${{ needs.verification-v05.outputs.sha }}
+      LINK: ${{ needs.verification-v05.outputs.link }}
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Installer les décodeurs
         run: |
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y ffmpeg poppler-utils fonts-dejavu-core
+          sudo apt-get install --no-install-recommends -y ffmpeg
           python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
           echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
+      - name: Télécharger les captures actuelles, précédentes et les mesures du build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          log="$RUNNER_TEMP/review.log"
+          trap 'echo "::error title=Relecture::ligne=$LINENO $(tail -c 670 "$log" | grep -ivE "http[s]?://|token|secret|credential" | tr "\n" " ")"' ERR
+          BENCH_ZIP=${BENCH_ZIP#sha256:} bash tests/audio-p0/review.sh 2>&1 | tee "$log"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16929679837/zip" > "$RUNNER_TEMP/earlier.zip"
+          cd "$RUNNER_TEMP"
+          echo 'f15b39769dec8bbd2653651d00440c9c11f5d45259906506df63cc258e59cae0  earlier.zip' | sha256sum -c
+          unzip -q earlier.zip -d earlier
+          (cd earlier && sha256sum -c SHA256SUMS.txt)
+          echo "::notice title=Relecture indépendante::$LINK"
+      - name: Examiner les PTS et les empreintes de chaque paquet des deux séries
+        shell: bash
+        run: |
+          trap 'echo "::error title=Horloges::$(tail -c 700 "$RUNNER_TEMP/opus.log" | tr "\n" " ")"' ERR
+          for suite in earlier bench; do
+            python3 tests/audio-p0/packets.py "$RUNNER_TEMP/$suite" "$RUNNER_TEMP/report" "$suite" 2>&1 | tee "$RUNNER_TEMP/opus.log"
+          done
       - name: Mesurer les blocs corrélés et contrôler les 20 fichiers MediaRecorder
         shell: bash
         run: |
@@ -547,10 +595,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: DSK-MV-v05-Contre-mesures
+          name: DSK-MV-v05-Correlations-et-PTS
           path: |
-            ${{ runner.temp }}/report/resultats.json
+            ${{ runner.temp }}/report/
             ${{ runner.temp }}/hashes.log
             ${{ runner.temp }}/comparison.log
           if-no-files-found: warn
           retention-days: 90
+      - name: Accès aux fichiers
+        run: |
+          {
+            echo '### Vérification indépendante, sans nouvelle compilation'
+            echo "[APK initial](https://github.com/$GITHUB_REPOSITORY/actions/runs/$TESTED_RUN/artifacts/16888229047) · [Journaux, fichiers REC et sortie Android]($LINK)"
+            echo 'Microphone virtuel et sortie mesurée séparément. Les conclusions sur les horodatages sont dans les fichiers Opus-*.json ; la publication ne valide pas un téléphone physique.'
+          } >> "$GITHUB_STEP_SUMMARY"
