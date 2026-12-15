@@ -44,22 +44,43 @@ class DskStreamingService : Service() {
         }
     }
 
-    private fun startAsForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
-            )
-        } else {
+    private fun startAsForeground(
+        notification: Notification,
+        cameraActive: Boolean,
+        mediaPlaybackActive: Boolean,
+        liveActive: Boolean
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification)
+            return
         }
+
+        var serviceTypes = 0
+        if (mediaPlaybackActive) {
+            serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cameraActive) {
+            serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            val microphoneGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (microphoneGranted) {
+                serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && liveActive) {
+            serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        }
+
+        // A legacy LIVE-only request on Android 10–13 keeps the original manifest
+        // behavior. Android 14+ receives SPECIAL_USE only when LIVE is requested.
+        if (serviceTypes == 0) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && liveActive) {
+                serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
+            }
+        }
+        startForeground(NOTIFICATION_ID, notification, serviceTypes)
     }
 
     private fun buildNotification(title: String, text: String): Notification {
@@ -152,6 +173,9 @@ class DskStreamingService : Service() {
         const val ACTION_STOP = "com.dskmv.streaming.STOP"
         const val EXTRA_TITLE = "dsk_stream_title"
         const val EXTRA_TEXT = "dsk_stream_text"
+        const val EXTRA_CAMERA_ACTIVE = "dsk_stream_camera_active"
+        const val EXTRA_MEDIA_PLAYBACK_ACTIVE = "dsk_stream_media_playback_active"
+        const val EXTRA_LIVE_ACTIVE = "dsk_stream_live_active"
         const val CHANNEL_ID = "dsk_mv_live"
         const val NOTIFICATION_ID = 7318
         const val STOP_REQUEST_CODE = 7319
