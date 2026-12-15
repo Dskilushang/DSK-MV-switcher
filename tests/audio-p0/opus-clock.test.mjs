@@ -42,7 +42,7 @@ test('separates bursts by Opus duration even across arbitrary REC chunk boundari
   // The final pair crosses a byte boundary and is pending until finish().
   const expected = recording(59, 119, 253, 313);
   for (let size = 1; size <= input.length; size++) {
-    assert.deepEqual(run(input, size), { bytes: expected, packets: 6, rawDuplicatePts: 1,
+    assert.deepEqual(run(input, size), { bytes: expected, packets: 6, rawDuplicatePts: 1, maxBurst: 2,
       adjusted: 4, maxShiftMs: 30, bypass: false });
   }
 });
@@ -54,6 +54,22 @@ test('respects video on either side and between a pair; never runs a clock over 
   assert.deepEqual(run(close(0, 20, 20), 4).bytes, close(19, 20, 50));
 });
 
+test('a burst of four cannot leave the middle two packets at 726 ms', () => {
+  // Regression for Android 14: REC with the orchestra only, run 49448757229.
+  const rec = times => join(head(), video(689), ...times.map(t => opus(t)), video(760));
+  const burst = rec([726, 726, 726, 726]);
+  for (const size of [1, 3, 33, burst.length]) {
+    const result = run(burst, size);
+    assert.equal(result.maxBurst, 4);
+    assert.equal(result.rawDuplicatePts, 3);
+    assert.deepEqual(result.bytes, rec([696, 716, 736, 756]));
+  }
+  const split = (a, b, c) => join(head(), opus(a), video(100), opus(b), opus(c), video(140));
+  assert.deepEqual(run(split(100, 100, 100)).bytes, split(70, 100, 130));
+  const blocked = join(head(), video(100), opus(100), opus(100), video(100));
+  assert.deepEqual(run(blocked).bytes, blocked);
+});
+
 test('track number comes from Tracks; do not shift past a cluster boundary or signed timecode range', () => {
   const recording = (a, b, c, d) => join(head(2), opus(a, 2), opus(b, 2), cluster(400), opus(c, 2), opus(d, 2));
   assert.deepEqual(run(recording(322, 322, 32750, 32750), 3).bytes, recording(292, 322, 32720, 32767));
@@ -61,7 +77,7 @@ test('track number comes from Tracks; do not shift past a cluster boundary or si
 
 test('leaves ordinary packets, pauses, marker-like payloads and video bytes untouched', () => {
   const clean = join(head(), opus(0), video(27), opus(49), opus(120), opus(912), cluster(3330), opus(0));
-  assert.deepEqual(run(clean, 1), { bytes: clean, packets: 5, rawDuplicatePts: 0,
+  assert.deepEqual(run(clean, 1), { bytes: clean, packets: 5, rawDuplicatePts: 0, maxBurst: 1,
     adjusted: 0, maxShiftMs: 0, bypass: false });
 });
 
@@ -72,6 +88,7 @@ test('unknown formats, lacing, partial blocks and excessive tails fall back with
     join(head(), opus(33), opus(33, 1, 'ff02')),
     join(head(), opus(33), opus(33, 1, 'ff03', 130)),
     join(head(), opus(33), opus(33).subarray(0, 8)),
+    join(head(), ...Array(17).fill(opus(65))),
     join(head(), opus(33), hex('a32ffffe'), Buffer.alloc(524289))
   ]) {
     const result = run(input, 16000);

@@ -1,14 +1,15 @@
-// Some Android WebViews deliver two 60 ms Opus packets with the same (or
+// Some Android WebViews deliver several 60 ms Opus packets with the same (or
 // nearly the same) timestamp. They are NOT duplicate samples. Only separate
-// such pairs; do not run a free-running clock over pauses or long recordings.
+// such bursts; do not run a free-running clock over pauses or long recordings.
 const PACKET_MS = 60;
 const BURST_MS = 10;
+const MAX_BURST = 16;
 const MAX_TAIL = 512 * 1024;
 const SEGMENT = 0x18538067;
 const CLUSTER = 0x1f43b675;
 
 type Element = { id: number; body: number; end: number };
-type Packet = { offset: number; time: number; lower: number };
+type Packet = { offset: number; time: number; lower: number; upper: number };
 
 function requireFormat(ok: boolean): asserts ok {
   if (!ok) throw new Error('Unsupported WebM layout');
@@ -66,7 +67,7 @@ const text = new TextDecoder();
 
 /** One instance per native REC. Consumes owned, incremental MediaRecorder bytes. */
 export class WebmOpusClock {
-  readonly stats = { packets: 0, rawDuplicatePts: 0, adjusted: 0, maxShiftMs: 0, bypass: false };
+  readonly stats = { packets: 0, rawDuplicatePts: 0, maxBurst: 0, adjusted: 0, maxShiftMs: 0, bypass: false };
   private tail = new Uint8Array(0);
   private cursor = 0;
   private header = 0;
@@ -75,20 +76,42 @@ export class WebmOpusClock {
   private cluster = -1;
   private previous = -1;
   private previousAudio = -1;
-  private pair: Packet[] = [];
+  private floor = 0;
+  private burst: Packet[] = [];
 
   private settle(bytes: Uint8Array, upper: number) {
-    if (this.pair.length === 2) {
-      const [a, b] = this.pair;
-      const half = Math.floor((PACKET_MS - (b.time - a.time)) / 2);
-      // Keep the original interleaving and cluster. Never move a block across
-      // a neighbouring timestamp, even if that leaves less than 60 ms.
-      this.move(bytes, a, -Math.max(0, Math.min(half, a.time - a.lower)));
-      const later = Math.max(0, Math.min(half, upper - b.time));
-      this.move(bytes, b, later);
-      this.previous = b.time + later;
+    const group = this.burst;
+    const n = group.length;
+    if (!n) return;
+    const last = group[n - 1];
+    last.upper = Math.max(last.time, Math.min(last.upper, upper));
+    let end = last.time;
+    if (n > 1) {
+      // Splitting consecutive pairs can leave their two middle timestamps
+      // equal. Fit the whole burst inside the original video interleaving.
+      // Every i..j needs (j-i) intervals inside [lower_i, upper_j].
+      let step = PACKET_MS;
+      for (let i = 0; i < n - 1; i++) {
+        for (let j = i + 1; j < n; j++) {
+          step = Math.min(step, Math.floor((group[j].upper - group[i].lower) / (j - i)));
+        }
+      }
+      // No legal room: preserve timestamps rather than moving video or data.
+      if (step > 0) {
+        for (let i = n - 2; i >= 0; i--) {
+          group[i].upper = Math.min(group[i].upper, group[i + 1].upper - step);
+        }
+        const start = Math.round((group[0].time + last.time - (n - 1) * step) / 2);
+        end = -step;
+        for (let i = 0; i < n; i++) {
+          const p = group[i];
+          end = Math.min(p.upper, Math.max(p.lower, end + step, start + i * step));
+          this.move(bytes, p, end - p.time);
+        }
+      }
     }
-    this.pair.length = 0;
+    this.floor = Math.max(this.floor, end + 1);
+    group.length = 0;
   }
 
   private move(bytes: Uint8Array, packet: Packet, shift: number) {
@@ -103,7 +126,7 @@ export class WebmOpusClock {
   private block(bytes: Uint8Array, item: Element) {
     const simple = item.id === 0xa3;
     const block = simple ? item : element(bytes, item.body);
-    requireFormat(!!block && block.end <= item.end && (simple || block.id === 0xa1));
+    requireFormat(block !== undefined && block.end <= item.end && (simple || block.id === 0xa1));
     const pos = block.body;
     requireFormat(block.end >= pos + 5 && this.cluster >= 0);
     const track = bytes[pos] - 0x80;
@@ -114,14 +137,26 @@ export class WebmOpusClock {
       requireFormat(simple && !(bytes[pos + 3] & 6) && block.end >= pos + 6 &&
         bytes[pos + 4] === 0xff && (bytes[pos + 5] & 63) === 3);
     }
-    if (this.pair.length === 2 || (this.pair.length && time - this.pair[0].time > BURST_MS)) {
+    if (this.burst.length && time - this.burst[0].time > BURST_MS) {
       this.settle(bytes, time - 1);
     }
     if (track === this.opus) {
+      requireFormat(this.burst.length < MAX_BURST);
       this.stats.packets++;
       if (this.previousAudio === this.cluster + time) this.stats.rawDuplicatePts++;
       this.previousAudio = this.cluster + time;
-      this.pair.push({ offset: pos + 1, time, lower: this.previous + 1 });
+      this.burst.push({
+        offset: pos + 1, time,
+        lower: Math.max(time - PACKET_MS / 2, Math.min(this.floor, time)),
+        upper: Math.min(time + PACKET_MS / 2, 32767)
+      });
+      this.stats.maxBurst = Math.max(this.stats.maxBurst, this.burst.length);
+    } else {
+      const beforeVideo = this.burst[this.burst.length - 1];
+      if (beforeVideo) {
+        beforeVideo.upper = Math.min(beforeVideo.upper, Math.max(beforeVideo.time, time - 1));
+      }
+      this.floor = time + 1;
     }
     this.previous = time;
   }
@@ -149,6 +184,7 @@ export class WebmOpusClock {
     } else if (item.id === CLUSTER) {
       this.settle(bytes, this.previous); // do not extend into the next cluster
       this.cluster = this.previous = -1;
+      this.floor = 0;
     } else if (item.id === 0xe7) {
       requireFormat(this.cluster < 0 && item.end > item.body && item.end - item.body <= 6);
       this.cluster = uint(bytes, item.body, item.end);
@@ -173,16 +209,16 @@ export class WebmOpusClock {
         this.accept(bytes, next);
         this.cursor = next.end;
       }
-      const cut = this.pair[0]?.offset ?? this.cursor;
+      const cut = this.burst[0]?.offset ?? this.cursor;
       requireFormat(bytes.length - cut <= MAX_TAIL);
       this.tail = bytes.slice(cut);
       this.cursor -= cut;
-      for (const packet of this.pair) packet.offset -= cut;
+      for (const packet of this.burst) packet.offset -= cut;
       return bytes.subarray(0, cut);
     } catch {
       // Unsupported stream: keep all pending bytes, then pass through unchanged.
       this.stats.bypass = true;
-      this.pair.length = 0;
+      this.burst.length = 0;
       this.tail = new Uint8Array(0);
       return bytes;
     }
