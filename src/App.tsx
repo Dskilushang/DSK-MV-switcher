@@ -66,6 +66,9 @@ export default function App() {
   const [mediaDuration, setMediaDuration] = useState(0);
   const [mediaCurrentTime, setMediaCurrentTime] = useState(0);
   const [isMediaPlaying, setIsMediaPlaying] = useState(false);
+  // User intent is separate from the HTMLMediaElement pause event: Android/WebView
+  // may emit pause while the Activity is backgrounded without an operator pause.
+  const [isMediaPlaybackRequested, setIsMediaPlaybackRequested] = useState(false);
   const [mediaAudioChannel, setMediaAudioChannel] = useState(8);
   const [mediaAudioRoutedChannel, setMediaAudioRoutedChannel] = useState<number | null>(null);
   const [mediaAudioError, setMediaAudioError] = useState('');
@@ -129,6 +132,7 @@ export default function App() {
 
   const pauseMedia = () => {
     mediaActionRef.current?.abort();
+    setIsMediaPlaybackRequested(false);
     mediaVideoRef.current?.pause();
   };
 
@@ -179,6 +183,12 @@ export default function App() {
       if (!video.paused) mixer.mediaPlaying();
       return;
     }
+    setIsMediaPlaybackRequested(true);
+    try {
+      await syncAndroidBackgroundService({ mediaPlaybackActive: true });
+    } catch (error) {
+      recordDiagnostic('warning', 'background', 'Service Android MEDIA indisponible ; lecture maintenue au premier plan', error);
+    }
     try {
       // play() alone can fire a play event on a failed pipeline with a frozen
       // clock. Reload the same source and keep the single Web Audio patch.
@@ -190,8 +200,10 @@ export default function App() {
       if (!action.signal.aborted && !video.muted) mixer.mediaPlaying();
     } catch (error) {
       if (action.signal.aborted || video.getAttribute('src') !== mediaUrl || (error instanceof DOMException && error.name === 'AbortError')) return;
+      setIsMediaPlaybackRequested(false);
       recordDiagnostic('error', 'media', 'Échec de lecture MEDIA', error);
       if (!video.error) setMediaAudioError(error instanceof Error ? error.message : 'Lecture impossible.');
+      void syncAndroidBackgroundService({ mediaPlaybackActive: false }).catch(() => undefined);
     }
   };
 
@@ -243,6 +255,8 @@ export default function App() {
 
   // --- CAMÉRAS & AUDIO ---
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  // Keep the operator's camera intent even if Android ends a WebView track in background.
+  const [isCameraRequested, setIsCameraRequested] = useState(false);
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'requesting' | 'active' | 'error'>('idle');
   const [cameraError, setCameraError] = useState('');
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -419,6 +433,46 @@ export default function App() {
   const production = useRef({ appHadLive: isLive, appHadRecording: isRecording });
   production.current = { appHadLive: isLive, appHadRecording: isRecording };
 
+  const syncAndroidBackgroundService = async (overrides: {
+    cameraActive?: boolean;
+    mediaPlaybackActive?: boolean;
+    liveActive?: boolean;
+  } = {}) => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+    const state = {
+      cameraActive: overrides.cameraActive ?? isCameraRequested,
+      mediaPlaybackActive: overrides.mediaPlaybackActive ?? isMediaPlaybackRequested,
+      liveActive: overrides.liveActive ?? isLive
+    };
+    if (!state.cameraActive && !state.mediaPlaybackActive && !state.liveActive) {
+      await DskStreaming.stopBackgroundService();
+      recordDiagnostic('info', 'background', 'Service de production Android arrêté : aucune source active');
+      return;
+    }
+    await DskStreaming.startBackgroundService({
+      title: state.liveActive ? 'DSK-MV — LIVE actif' : 'DSK-MV — Production active',
+      text: [
+        state.cameraActive ? 'CAM1' : '',
+        state.mediaPlaybackActive ? 'MEDIA' : '',
+        state.liveActive ? 'LIVE OBS' : ''
+      ].filter(Boolean).join(' · '),
+      ...state
+    });
+    recordDiagnostic('info', 'background', 'Service de production Android synchronisé', state);
+  };
+
+  const backgroundServiceEffectMounted = useRef(false);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+    if (!backgroundServiceEffectMounted.current) {
+      backgroundServiceEffectMounted.current = true;
+      return;
+    }
+    void syncAndroidBackgroundService().catch(error => {
+      recordDiagnostic('error', 'background', 'Synchronisation du service Android impossible', error);
+    });
+  }, [isCameraRequested, isMediaPlaybackRequested, isLive]);
+
   const releaseCamera = useCallback(() => {
     cameraSession.current?.abort();
     setCameraAudioError('');
@@ -429,6 +483,7 @@ export default function App() {
   const startCamera = async () => {
     if (cameraSession.current) return;
     setCameraError('');
+    setIsCameraRequested(true);
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraStatus('error');
       setCameraError("L'accès caméra n'est pas disponible dans ce contexte Android.");
@@ -452,6 +507,13 @@ export default function App() {
       }
       signal.addEventListener('abort', stopTracks, { once: true });
       if (!stream.active) throw new Error('La caméra a interrompu son flux.');
+      try {
+        // Start while the Activity is visible: Android 14 does not allow a
+        // camera foreground service to be created after the app is backgrounded.
+        await syncAndroidBackgroundService({ cameraActive: true });
+      } catch (error) {
+        recordDiagnostic('warning', 'background', 'Service Android caméra indisponible ; capture limitée au premier plan', error);
+      }
       stream.getVideoTracks().forEach((track) => {
         recordDiagnostic('info', 'camera', 'Piste caméra activée', { label: track.label, readyState: track.readyState, settings: track.getSettings() });
         track.addEventListener('ended', () => {
@@ -481,6 +543,7 @@ export default function App() {
     } catch (err) {
       if (signal.aborted) return;
       releaseCamera();
+      setIsCameraRequested(false);
       const error = err instanceof Error ? err : new Error("Échec de l'activation de la caméra.");
       const messages: Record<string, string> = {
         NotAllowedError: "Accès caméra refusé par Android. Vérifiez l'autorisation Caméra de l'application.",
@@ -495,8 +558,12 @@ export default function App() {
   };
 
   const stopCamera = () => {
+    setIsCameraRequested(false);
     releaseCamera();
     setCameraStream(null);
+    void syncAndroidBackgroundService({ cameraActive: false }).catch(error => {
+      recordDiagnostic('warning', 'background', 'Arrêt du service caméra Android impossible', error);
+    });
     setCameraStatus('idle');
     setCameraError('');
     recordDiagnostic('info', 'camera', 'Caméra locale désactivée manuellement');
@@ -517,6 +584,29 @@ export default function App() {
     });
     return () => { video.srcObject = null; };
   }, [cameraStream, releaseCamera]);
+
+  useEffect(() => {
+    const restoreProductionAfterForeground = () => {
+      if (document.visibilityState !== 'visible') return;
+      const media = mediaVideoRef.current;
+      if (isMediaPlaybackRequested && media?.paused) {
+        void media.play().then(() => {
+          recordDiagnostic('info', 'background', 'Lecture MEDIA rétablie au retour au premier plan');
+        }).catch(error => {
+          recordDiagnostic('warning', 'background', 'Reprise MEDIA refusée au retour au premier plan', error);
+        });
+      }
+      if (isCameraRequested && !cameraStream && !cameraSession.current) {
+        recordDiagnostic('warning', 'background', 'CAM1 demandée mais piste absente au retour ; tentative de réactivation');
+        void startCamera();
+      }
+      void syncAndroidBackgroundService().catch(error => {
+        recordDiagnostic('error', 'background', 'Réactivation du service Android au retour impossible', error);
+      });
+    };
+    document.addEventListener('visibilitychange', restoreProductionAfterForeground);
+    return () => document.removeEventListener('visibilitychange', restoreProductionAfterForeground);
+  }, [isMediaPlaybackRequested, isCameraRequested, cameraStream]);
 
   // --- RÉCEPTION DES CAMÉRAS DISTANTES ---
   const createCameraReceiver = () => new CameraLanReceiver(
@@ -1198,17 +1288,14 @@ export default function App() {
         await stopObsStream();
         setIsLive(false);
         if (isAndroid) {
-          await DskStreaming.stopBackgroundService();
-          recordDiagnostic('info', 'live', 'Service Android LIVE arrêté');
+          await syncAndroidBackgroundService({ liveActive: false });
+          recordDiagnostic('info', 'live', 'Service Android recalculé après arrêt LIVE');
         }
         setLiveMessage('Diffusion OBS arrêtée.');
       } else {
         if (isAndroid) {
           recordDiagnostic('info', 'live', 'Démarrage du service Android LIVE demandé');
-          await DskStreaming.startBackgroundService({
-            title: 'DSK-MV — LIVE actif',
-            text: 'Maintien de la session OBS en arrière-plan'
-          });
+          await syncAndroidBackgroundService({ liveActive: true });
           recordDiagnostic('info', 'live', 'Service Android LIVE démarré');
         }
 
@@ -1220,13 +1307,13 @@ export default function App() {
             recordDiagnostic('info', 'live', 'Diffusion OBS confirmée active');
             setLiveMessage('Diffusion OBS active.');
           } else {
-            if (isAndroid) await DskStreaming.stopBackgroundService();
+            if (isAndroid) await syncAndroidBackgroundService({ liveActive: false });
             setLiveMessage('OBS n’a pas confirmé le démarrage du direct.');
           }
         } catch (error) {
           if (isAndroid) {
             try {
-              await DskStreaming.stopBackgroundService();
+              await syncAndroidBackgroundService({ liveActive: false });
             } catch {
               setLiveMessage('Échec du démarrage OBS ; le service Android doit être arrêté manuellement.');
               return;
@@ -1337,6 +1424,8 @@ export default function App() {
                   ...mediaPlaybackState(player), pipeline: player.error?.message.match(/PIPELINE_ERROR_[A-Z_]+/)?.[0]
                 });
                 setIsMediaPlaying(false);
+                setIsMediaPlaybackRequested(false);
+                void syncAndroidBackgroundService({ mediaPlaybackActive: false }).catch(() => undefined);
                 setMediaAudioError(player.error?.code === MediaError.MEDIA_ERR_NETWORK
                   ? 'Lecture interrompue. Réessayez ou rechargez une copie locale du fichier.'
                   : 'Lecture impossible. Vérifiez le fichier et son format.');
@@ -1361,12 +1450,22 @@ export default function App() {
               onPlay={() => {
                 recordDiagnostic('info', 'media', 'Lecture MEDIA', { loop: mediaLoop, channel: mediaAudioRoutedChannel });
                 setIsMediaPlaying(true);
+                setIsMediaPlaybackRequested(true);
               }}
               onPause={() => {
-                if (mediaUrl) recordDiagnostic('info', 'media', 'Pause MEDIA');
+                // Do not clear operator intent here: Android may pause the
+                // WebView element transiently while the app is backgrounded.
+                if (mediaUrl) recordDiagnostic('info', 'media', 'Événement pause MEDIA', {
+                  visibilityState: document.visibilityState,
+                  playbackRequested: isMediaPlaybackRequested
+                });
                 setIsMediaPlaying(false);
               }}
-              onEnded={() => setIsMediaPlaying(false)}
+              onEnded={() => {
+                setIsMediaPlaying(false);
+                setIsMediaPlaybackRequested(false);
+                void syncAndroidBackgroundService({ mediaPlaybackActive: false }).catch(() => undefined);
+              }}
               hidden={!showMedia}
             />
             {showMedia && !mediaUrl && <EmptyMonitor icon={<Film />} label="Aucun média chargé" />}
