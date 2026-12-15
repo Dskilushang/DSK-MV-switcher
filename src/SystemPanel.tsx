@@ -37,6 +37,7 @@ type SystemPanelProps = {
   cameraPort: string;
   obsStatus: ObsStatus;
   connectedCameras: number;
+  totalRemoteCameras: number;
   isRecording: boolean;
   isLive: boolean;
   onApplyProfile: (profile: Pick<SystemProfile, 'obsHost' | 'obsPort' | 'cameraHost' | 'cameraPort'>) => void;
@@ -99,7 +100,7 @@ function CheckRow({ item }: { item: CheckItem }) {
 export default function SystemPanel(props: SystemPanelProps) {
   const {
     open, onClose, obsHost, obsPort, cameraHost, cameraPort,
-    obsStatus, connectedCameras, isRecording, isLive, onApplyProfile
+    obsStatus, connectedCameras, totalRemoteCameras, isRecording, isLive, onApplyProfile
   } = props;
   const [profiles, setProfiles] = useState<SystemProfile[]>([]);
   const [profileName, setProfileName] = useState('');
@@ -278,30 +279,19 @@ export default function SystemPanel(props: SystemPanelProps) {
   const process = showDiagnostics ? getAndroidProcessReport() : null;
 
   return (
-    <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/85 p-3">
-      <section className="flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-600 bg-slate-950 shadow-2xl">
-        <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-3">
-          <div>
-            <h2 className="text-sm font-black tracking-widest text-sky-300">DSK SYSTEM</h2>
-            <p className="text-[10px] text-slate-400">Paramètres · Profils · Périphériques · Stabilité</p>
-          </div>
-          <button onClick={onClose} className="min-h-10 min-w-10 rounded bg-slate-800 text-white">✕</button>
-        </header>
-
-        <nav className="grid grid-cols-4 gap-1 border-b border-slate-800 bg-slate-900 p-2">
-          {([
-            ['overview', 'ÉTAT SYSTÈME'],
-            ['profiles', 'PROFILS'],
-            ['devices', 'PÉRIPHÉRIQUES'],
-            ['diagnostics', 'JOURNAL LOGS']
-          ] as const).map(([tab, label]) => (
-            <button key={tab} onClick={() => setActiveTab(tab)} className={`rounded px-2 py-3 text-[10px] font-black ${activeTab === tab ? 'bg-sky-700 text-white' : 'bg-slate-800 text-slate-400'}`}>
-              {label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+    <section className="system-pane" aria-label="DSK System">
+      <nav aria-label="Outils du système" className="tool-tabs">
+        {([
+          ['overview', 'ÉTAT SYSTÈME'],
+          ['profiles', 'PROFILS'],
+          ['devices', 'PÉRIPHÉRIQUES'],
+          ['diagnostics', 'JOURNAL LOGS']
+        ] as const).map(([tab, label]) => (
+          <button key={tab} aria-pressed={activeTab === tab} onClick={() => setActiveTab(tab)}>{label}</button>
+        ))}
+        <button onClick={onClose} aria-label="Fermer le système">✕</button>
+      </nav>
+      <div className="tool-body" key={activeTab}>
           {activeTab === 'overview' && (
             <>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -315,7 +305,7 @@ export default function SystemPanel(props: SystemPanelProps) {
                 </div>
                 <div className="rounded border border-slate-800 bg-slate-900 p-3">
                   <p className="text-[9px] text-slate-500">CAMÉRAS DISTANTES</p>
-                  <p className="mt-1 text-xs font-black text-slate-100">{connectedCameras}/7</p>
+                  <p className="mt-1 text-xs font-black text-slate-100">{connectedCameras}/{totalRemoteCameras}</p>
                 </div>
                 <div className="rounded border border-slate-800 bg-slate-900 p-3">
                   <p className="text-[9px] text-slate-500">PRODUCTION</p>
@@ -432,8 +422,7 @@ export default function SystemPanel(props: SystemPanelProps) {
               </div>
             </>
           )}
-        </div>
-      </section>
-    </div>
+      </div>
+    </section>
   );
 }

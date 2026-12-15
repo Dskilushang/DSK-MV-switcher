@@ -383,6 +383,78 @@ test('Android: a pending REC cannot start twice, and a frozen PGM still supplies
   assert.equal(await canvas.evaluate(c => c.toDataURL()), before);
 });
 
+test('719×327: CAM 1 is local, CAM 2–8 register independently and MEDIA is a ninth source', async t => {
+  const { page, button } = await openApp(t, observeMixer);
+  await page.setViewportSize({ width: 719, height: 327 });
+  const cameras = ['CAM 1', 'CAM 2', 'CAM 3', 'CAM 4', 'CAM 5', 'CAM 6', 'CAM 7', 'CAM 8'];
+  const sources = [...cameras, 'MEDIA'];
+  const bank = page.getByRole('region', { name: 'Sources vidéo' });
+  const tile = name => bank.getByRole('group', { name, exact: true });
+  assert.deepEqual(await bank.locator('b').allTextContents(), sources);
+  for (const name of sources) {
+    const bounds = await tile(name).boundingBox();
+    assert.ok(bounds && bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 719 &&
+      bounds.y + bounds.height <= 327, `${name} must be on screen without scrolling`);
+  }
+
+  await tile('CAM 1').getByRole('button', { name: 'Activer' }).tap();
+  await page.waitForFunction(() => document.getElementById('local-camera')?.videoWidth > 0);
+  // Leave the seven real WebRTC receivers waiting for senders without opening any network sockets.
+  await page.evaluate(() => {
+    window.registrations = [];
+    window.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      constructor(url) {
+        this.params = new URL(url).searchParams;
+        queueMicrotask(() => this.onopen());
+      }
+      send(data) {
+        const { type, role, stream } = JSON.parse(data);
+        if (type === 'register' && role === 'receiver' && role === this.params.get('role') && stream === this.params.get('stream')) {
+          window.registrations.push(stream);
+        }
+      }
+      close() { this.readyState = 3; }
+    };
+  });
+  await tile('CAM 8').getByRole('button', { name: 'Configurer' }).tap();
+  await page.getByLabel('IP du PC DSK Receiver').fill('dsk.invalid');
+  await page.getByLabel('Code d’association', { exact: true }).fill('test-pairing-code');
+  await button('CONNECTER CAM 2–8').tap();
+  const states = page.getByRole('list', { name: 'État des caméras distantes' });
+  await states.getByText('En attente', { exact: true }).nth(6).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.registrations.splice(0).sort()),
+    ['cam-2', 'cam-3', 'cam-4', 'cam-5', 'cam-6', 'cam-7', 'cam-8']);
+
+  await button('Régie vidéo').tap();
+  await tile('CAM 8').getByRole('button', { name: 'Annuler' }).tap();
+  assert.equal(await bank.getByRole('button', { name: 'Annuler' }).count(), 6);
+  await tile('CAM 8').getByRole('button', { name: 'Activer' }).tap();
+  await tile('CAM 8').getByRole('button', { name: 'Annuler' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.registrations), ['cam-8']);
+  for (const name of cameras) {
+    await button(`${name} vers Preview`).tap();
+    assert.equal(await page.locator('.preview .monitor-source').innerText(), name);
+    await button('CUT').tap();
+    assert.equal(await page.locator('.program .monitor-source').innerText(), name);
+  }
+  assert.deepEqual(await page.evaluate(() => [window.captures.length, window.captures[0].active,
+    window.captures[0] === document.getElementById('local-camera').srcObject]), [1, true, true]);
+  await button('Charger').tap();
+  await page.locator('input[accept="video/*"]').setInputFiles({
+    name: 'ninth.webm', mimeType: 'video/webm', buffer: Buffer.from(await page.evaluate(makeClip))
+  });
+  await page.waitForFunction(() => document.getElementById('media-player').videoWidth > 0);
+  await button('Régie vidéo').tap();
+  await button('MEDIA vers Preview').tap();
+  assert.equal(await page.locator('.preview .monitor-source').innerText(), 'MEDIA');
+  assert.equal(await page.locator('.program .monitor-source').innerText(), 'CAM 8');
+  await button('Overlays & effets').tap();
+  await button('PIP').tap();
+  assert.deepEqual(await page.getByLabel('Source secondaire').locator('option').allTextContents(), sources);
+});
+
 test('PC/OBS allocates only the eight selected ISO taps, then releases them without touching PGM', async t => {
   const { page, button } = await startMixer(t);
   await page.evaluate(() => {
