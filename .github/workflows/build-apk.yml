@@ -268,7 +268,13 @@ jobs:
         shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --console=plain 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+          set -o pipefail
+          log="$RUNNER_TEMP/gradle.log"
+          if ! ./gradlew assembleDebug --console=plain 2>&1 | tee "$log"; then
+            # Also surface the cause when Gradle fails before artifact upload.
+            echo "::error title=Gradle assembleDebug::$(tail -c 3600 "$log" | tr '\r\n' ' ')"
+            exit 1
+          fi
 
       - name: Sauvegarder l'APK
         if: env.DSK_AUDIO_P0 == ''
