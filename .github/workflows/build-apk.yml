@@ -1,45 +1,454 @@
-name: Audio P0 · contre-vérification hors ligne
-run-name: Copie des ZIP du run 49558840847 sans recompilation
+name: Build Android APK
+
 on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
-permissions: {}
+    inputs:
+      android_p0:
+        description: 'Essai isolé Audio P0 (audio-p0) ou diagnostic des processus Android 14'
+        type: choice
+        options: ['off', 'matrix', 'renderer-control', 'audio-p0']
+        default: 'off'
+
+env:
+  TRIAL_APK: DSK-MV-Audio-P0-v05.apk
+
 jobs:
-  copie:
-    name: Contrôler les empreintes avant et après copie sans branche ni tag
-    if: github.repository == 'Dskilushang/DSK-MV-switcher' && github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
+  android-p0:
+    if: github.event_name == 'workflow_dispatch' && (inputs.android_p0 == 'matrix' || inputs.android_p0 == 'renderer-control')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsk-r8-apk-debug
+          path: ${{ runner.temp }}/apk
+      - run: npm ci --ignore-scripts
+      - name: Observer les processus DSK et WebView sur Android 14
+        env:
+          P0_MODE: ${{ inputs.android_p0 }}
+        run: bash tests/android/avd.sh
+      - name: Conserver les mesures et journaux de l’émulateur
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-p0-android-34
+          path: ${{ runner.temp }}/p0
+          retention-days: 14
+
+  build-camera-companion:
+    if: inputs.android_p0 != 'audio-p0'
+    name: Build DSK Camera Android
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: camera-companion
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Configurer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Installer les dépendances DSK Camera
+        run: npm ci
+
+      - name: Vérifier TypeScript et compiler DSK Camera
+        run: npm run build
+
+      - name: Générer le projet Android natif
+        run: npx cap add android
+
+      - name: Synchroniser Capacitor
+        run: npx cap sync android
+
+      - name: Déclarer et vérifier la permission caméra Android
+        run: |
+          python - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          source = manifest.read_text(encoding="utf-8")
+          opening = re.search(r"<manifest\b[^>]*>", source)
+          if opening is None:
+              raise SystemExit("Balise manifest introuvable")
+          additions = []
+          if "android.permission.CAMERA" not in source:
+              additions.append('    <uses-permission android:name="android.permission.CAMERA" />')
+          if "android.hardware.camera.any" not in source:
+              additions.append('    <uses-feature android:name="android.hardware.camera.any" android:required="true" />')
+          if additions:
+              source = source[:opening.end()] + "\n" + "\n".join(additions) + source[opening.end():]
+          root = ET.fromstring(source)
+          ns = "{http://schemas.android.com/apk/res/android}"
+          permissions = [node.attrib.get(ns + "name") for node in root.findall("uses-permission")]
+          features = [node.attrib.get(ns + "name") for node in root.findall("uses-feature")]
+          if "android.permission.CAMERA" not in permissions:
+              raise SystemExit("Permission CAMERA absente du manifeste")
+          if "android.hardware.camera.any" not in features:
+              raise SystemExit("Fonction caméra absente du manifeste")
+          manifest.write_text(source, encoding="utf-8")
+          print("OK : permission CAMERA et fonctionnalité caméra déclarées.")
+          PY
+
+      - name: Compiler l’APK DSK Camera
+        working-directory: camera-companion/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Sauvegarder l’APK DSK Camera
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-camera-android-debug
+          path: camera-companion/android/app/build/outputs/apk/debug/app-debug.apk
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      DSK_AUDIO_P0: ${{ inputs.android_p0 == 'audio-p0' && 'v05' || '' }}
+    outputs:
+      apk_id: ${{ steps.trial.outputs.artifact-id }}
+      apk_url: ${{ steps.trial.outputs.artifact-url }}
+      zip_sha: ${{ steps.trial.outputs.artifact-digest }}
+      apk_sha: ${{ steps.verify.outputs.apk_sha }}
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Exiger le commit demandé et un répertoire de travail vierge
+        if: env.DSK_AUDIO_P0 != ''
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test ! -e android
+          test ! -e dist
+          echo "::notice title=Source Audio P0::commit=$GITHUB_SHA tree=$(git rev-parse HEAD^{tree}) ref=$GITHUB_REF"
+
+      - name: Configurer Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 20
+
+      - name: Configurer Java 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Vérifier les types TypeScript
+        run: npx tsc --noEmit
+
+      - name: Vérifier l’horodatage Opus et la conservation des blocs WebM
+        run: node --test tests/audio-p0/opus-clock.test.mjs
+
+      - name: Vérifier la syntaxe du DSK Audio Receiver
+        run: node --check receiver/server.mjs
+
+      - name: Compiler l'application web (Vite)
+        run: npm run build
+
+      - name: Ajouter la plateforme Android
+        run: npx cap add android
+
+      - name: Synchroniser Capacitor
+        run: npx cap sync android
+
+      - name: Verrouiller Android en mode paysage
+        run: |
+          python - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit(f"Manifeste Android introuvable : {manifest}")
+
+          source = manifest.read_text(encoding="utf-8")
+          manifest_opening = re.search(r"<manifest\b[^>]*>", source, re.DOTALL)
+          if manifest_opening is None:
+              raise SystemExit("Balise manifest introuvable")
+
+          required_permissions = [
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+          ]
+          missing_permissions = [
+              permission for permission in required_permissions
+              if f'android:name="{permission}"' not in source
+          ]
+          if missing_permissions:
+              permission_xml = "".join(
+                  f'\n    <uses-permission android:name="{permission}" />'
+                  for permission in missing_permissions
+              )
+              insert_at = manifest_opening.end()
+              source = source[:insert_at] + permission_xml + source[insert_at:]
+          activity_pattern = re.compile(r"<activity\b[^>]*>.*?</activity>", re.DOTALL)
+          matches = list(activity_pattern.finditer(source))
+          launchers = [
+              match for match in matches
+              if "android.intent.action.MAIN" in match.group(0)
+              and "android.intent.category.LAUNCHER" in match.group(0)
+          ]
+          if len(launchers) != 1:
+              raise SystemExit(f"Une seule Activity MAIN/LAUNCHER attendue, trouvé : {len(launchers)}")
+
+          match = launchers[0]
+          opening = re.search(r"<activity\b[^>]*>", match.group(0), re.DOTALL)
+          if opening is None:
+              raise SystemExit("Balise Activity principale introuvable")
+
+          tag = re.sub(r'\s+android:screenOrientation="[^"]*"', "", opening.group(0))
+          tag = tag[:-1] + ' android:screenOrientation="landscape">'
+          updated_activity = match.group(0)[:opening.start()] + tag + match.group(0)[opening.end():]
+          updated = source[:match.start()] + updated_activity + source[match.end():]
+
+          root = ET.fromstring(updated)
+          ns = "{http://schemas.android.com/apk/res/android}"
+          verified = []
+          for activity in root.findall("application/activity"):
+              has_main = any(
+                  item.attrib.get(ns + "name") == "android.intent.action.MAIN"
+                  for filt in activity.findall("intent-filter")
+                  for item in filt.findall("action")
+              )
+              has_launcher = any(
+                  item.attrib.get(ns + "name") == "android.intent.category.LAUNCHER"
+                  for filt in activity.findall("intent-filter")
+                  for item in filt.findall("category")
+              )
+              if has_main and has_launcher and activity.attrib.get(ns + "screenOrientation") == "landscape":
+                  verified.append(activity)
+
+          if len(verified) != 1:
+              raise SystemExit("Échec de vérification : l'Activity de lancement n'est pas en paysage")
+
+          manifest.write_text(updated, encoding="utf-8")
+          print("OK : Activity principale Android verrouillée en landscape.")
+          PY
+
+      - name: Inscrire le commit, le run et les empreintes dans le paquet de test
+        if: env.DSK_AUDIO_P0 != ''
+        run: python3 scripts/audio_p0.py prepare
+
+      - name: Compiler l'APK (Debug)
+        working-directory: android
+        shell: bash
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          log="$RUNNER_TEMP/gradle.log"
+          if ! ./gradlew assembleDebug --console=plain 2>&1 | tee "$log"; then
+            # Also surface the cause when Gradle fails before artifact upload.
+            echo "::error title=Gradle assembleDebug::$(tail -c 3600 "$log" | tr '\r\n' ' ')"
+            exit 1
+          fi
+
+      - name: Sauvegarder l'APK
+        if: env.DSK_AUDIO_P0 == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsk-r8-apk-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Vérifier le binaire Gradle, le manifeste, les ressources et la signature
+        id: verify
+        if: env.DSK_AUDIO_P0 != ''
+        shell: bash
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$TRIAL_APK"
+          mkdir preuves
+          cp "$RUNNER_TEMP/gradle.log" preuves/
+          export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
+          python3 scripts/audio_p0.py verify "$TRIAL_APK" | tee preuves/verification.json
+          unzip -p "$TRIAL_APK" assets/dsk-build.json > preuves/dsk-build.json
+          zipalign -c -p 4 "$TRIAL_APK"
+          apksigner verify --verbose --print-certs "$TRIAL_APK" 2>&1 | tee preuves/signature.txt
+          aapt dump badging "$TRIAL_APK" > preuves/manifest.txt
+          grep -F "package: name='com.dskmv.app.audiop0v05' versionCode='5' versionName='1.0-test-cam8-audio-p0.5'" preuves/manifest.txt
+          grep -F "application-label:'DSK-MV Audio P0 v05'" preuves/manifest.txt
+          for perm in CAMERA RECORD_AUDIO MODIFY_AUDIO_SETTINGS; do
+            grep -F "uses-permission: name='android.permission.$perm'" preuves/manifest.txt
+          done
+          sha256sum "$TRIAL_APK" | tee preuves/SHA256SUMS.txt
+          echo "apk_sha=$(cut -d' ' -f1 preuves/SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+          echo "::notice title=APK compilé::$(cat preuves/verification.json)"
+          echo "::notice title=Signature::$(grep -E '^Verifies|^Verified using|^Signer #1 certificate SHA-256' preuves/signature.txt | paste -sd ';')"
+          echo "::notice title=Identité::$(grep -E '^package:|^application-label:|^targetSdkVersion:' preuves/manifest.txt | paste -sd ';')"
+
+      - name: Publier uniquement cet APK dans le ZIP
+        id: trial
+        if: env.DSK_AUDIO_P0 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSK-MV-Audio-P0-v05
+          path: ${{ env.TRIAL_APK }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Conserver le rapport de compilation et de signature séparément
+        if: env.DSK_AUDIO_P0 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSK-MV-Compilation-Audio-P0-v05
+          path: preuves/
+          if-no-files-found: error
+          retention-days: 90
+
+  attestation-audio:
+    name: Vérifier le ZIP et attester l’APK par GitHub (SLSA)
+    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'audio-p0'
+    needs: build
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
-      attestations: read
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      # No checkout, no third-party action, no build, no user-controlled IDs.
-      # Use only the authenticated GitHub APIs for these already public ZIPs.
-      # No installation binary is added to a tree or referenced from Git history.
-      - name: Recontrôler les trois ZIP et la provenance du fichier APK
-        shell: bash
+      # No checkout, npm or Gradle in the job with signing privileges.
+      - name: Retélécharger le ZIP de ce run et comparer les deux SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.build.outputs.apk_id }}
+          ZIP_SHA: ${{ needs.build.outputs.zip_sha }}
+          APK_SHA: ${{ needs.build.outputs.apk_sha }}
         run: |
-          set -euo pipefail
-          fetch() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$3"
-            printf '%s  %s\n' "$2" "$3" | sha256sum -c
-          }
-          fetch 16888229047 24fcc3d9e81a52c7c7451d1216659326bd42ba82504db4c2db519964a27a9b55 DSK-MV-Audio-P0-v05.zip
-          fetch 16888253968 e0bc55feb4d433c3de2150e1b1ba14445bdf8d7d286292fd9f445a5221b4dbb9 DSK-MV-Compilation-Audio-P0-v05.zip
-          fetch 16889096887 b705ba36a6eb09bda86778f4cc71a8e2098f2d5b7b15576553e845f49ea66203 DSK-MV-Mesures-Audio-P0-v05.zip
-          apk=DSK-MV-Audio-P0-v05.apk
-          test "$(unzip -Z1 DSK-MV-Audio-P0-v05.zip)" = "$apk"
-          unzip -p DSK-MV-Audio-P0-v05.zip "$apk" > "$apk"
-          printf '%s  %s\n' 8f59d678b41eae5e25f58020db3ca452549ffc57c1e12074ddf9d11ff98c3490 "$apk" | sha256sum -c
-          gh attestation verify "$apk" -R "$GITHUB_REPOSITORY" --source-digest b7a60ea7438f24f91286b0a2292bd2924ffb850a \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-apk.yml" --deny-self-hosted-runners
-          for file in DSK-MV-Audio-P0-v05.zip DSK-MV-Compilation-Audio-P0-v05.zip DSK-MV-Mesures-Audio-P0-v05.zip; do
-            # Transfer via unreferenced API objects, as Actions redirects are
-            # unavailable to the independent checker. Do not update any ref.
-            oid=$(python3 -c 'import base64,json,sys; print(json.dumps(dict(encoding="base64",content=base64.b64encode(open(sys.argv[1], "rb").read()).decode())))' "$file" | gh api "repos/$GITHUB_REPOSITORY/git/blobs" --method POST --input - --jq '.sha')
-            test "$(git hash-object --no-filters "$file")" = "$oid"
-            echo "::notice title=$file::$oid"
-          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > livraison.zip
+          printf '%s  livraison.zip\n' "${ZIP_SHA#sha256:}" | sha256sum -c
+          test "$(unzip -Z1 livraison.zip)" = "$TRIAL_APK"
+          unzip livraison.zip "$TRIAL_APK"
+          printf '%s  %s\n' "$APK_SHA" "$TRIAL_APK" | sha256sum -c
+          test "$(unzip -p "$TRIAL_APK" assets/dsk-build.json | jq -r .commit)" = "$GITHUB_SHA"
+          echo "::notice title=ZIP vérifié::ID=$ID ZIP=$ZIP_SHA APK=$APK_SHA bytes=$(stat -c %s "$TRIAL_APK")"
+
+      - name: Attester le SHA-256 de l’APK, pas celui du ZIP
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.TRIAL_APK }}
+          create-storage-record: false
+
+      - name: Vérifier la signature de provenance et le commit exact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          ATTESTATION: ${{ steps.attest.outputs.attestation-url }}
+          APK_URL: ${{ needs.build.outputs.apk_url }}
+        run: |
+          gh attestation verify "$TRIAL_APK" -R "$GITHUB_REPOSITORY" --bundle "$BUNDLE" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-apk.yml"
+          echo "::notice title=Provenance vérifiée::$ATTESTATION commit=$GITHUB_SHA"
+          {
+            echo "### [Sources $GITHUB_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)"
+            echo "[APK en ZIP]($APK_URL) · [Attestation GitHub]($ATTESTATION)"
+            echo '```'
+            sha256sum "$TRIAL_APK"
+            unzip -p "$TRIAL_APK" assets/dsk-build.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mesures-audio:
+    name: Vérifier le web, les REC et la sortie Android 14 avec et sans REC
+    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'audio-p0'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DSK-MV-Audio-P0-v05
+      - name: Recompiler les sources du même SHA sur un second runner et comparer chaque octet
+        shell: bash
+        env:
+          APK_SHA: ${{ needs.build.outputs.apk_sha }}
+        run: |
+          printf '%s  %s\n' "$APK_SHA" "$TRIAL_APK" | sha256sum -c
+          npm ci
+          npm run build
+          mkdir -p "$RUNNER_TEMP/results"
+          cp tests/audio-p0/SOURCES.md "$RUNNER_TEMP/results/"
+          python3 scripts/audio_p0.py verify "$TRIAL_APK" | tee "$RUNNER_TEMP/results/rebuild.json"
+          echo "::notice title=Recompilation web identique::$(cat "$RUNNER_TEMP/results/rebuild.json")"
+
+      - name: Vérifier les empreintes des trois enregistrements publics
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y ffmpeg pulseaudio pulseaudio-utils xvfb xauth
+          python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
+          echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
+          python3 tests/audio-p0/fixtures.py "$RUNNER_TEMP/recordings"
+
+      - name: Chrome · sources enregistrées, micro virtuel et analyse des WebM
+        id: browser
+        shell: bash
+        run: |
+          set -o pipefail
+          input="$RUNNER_TEMP/recordings"
+          output="$RUNNER_TEMP/results/browser"
+          trap 'echo "::error title=Chrome::$(tail -c 1000 "$RUNNER_TEMP/browser.log" | tr "\n" " ")"' ERR
+          node tests/audio-p0/record.mjs browser "$input" "$output" 2>&1 | tee "$RUNNER_TEMP/browser.log"
+
+      - name: Décoder et vérifier les WebM de Chrome
+        run: python3 tests/audio-p0/analyse.py "$RUNNER_TEMP/recordings" "$RUNNER_TEMP/results/browser"
+
+      - name: Android 14 · micro virtuel, WebView, MediaStore et sortie système avec et sans REC
+        id: emulator
+        if: ${{ !cancelled() && (steps.browser.outcome == 'success' || steps.browser.outcome == 'failure') }}
+        run: bash tests/audio-p0/emulator.sh
+
+      - name: Décoder les REC MediaStore et identifier le son du retour Android
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        run: python3 tests/audio-p0/analyse.py "$RUNNER_TEMP/recordings" "$RUNNER_TEMP/results/android"
+
+      - name: Conserver les REC et les résultats, y compris les essais incomplets
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSK-MV-Mesures-Audio-P0-v05
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
+          retention-days: 90
