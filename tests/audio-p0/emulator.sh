@@ -55,17 +55,10 @@ echo "::notice title=Installation Android 14::$(grep 'Current WebView package' "
 # As for the process matrix, let Play Services finish the first boot.
 sleep 120
 adb emu avd hostmicon
-if [[ ${1:-} == phases ]]; then
-  # Do not request a different starting volume for the independent check.
-  sha256sum "$out/installed.apk" | cut -d' ' -f1 > "$results/installed.sha256"
-  grep 'Current WebView package' "$out/view.txt" > "$results/webview.txt"
-  cp "$out/virtual.pa" "$results/"
-else
-  adb shell cmd media_session volume --stream 3 --set 10
-fi
+adb shell cmd media_session volume --stream 3 --set 10
 ffmpeg -v error -nostdin -stream_loop -1 -i "$inputs/speech.wav" -f s16le - | \
   pacat --playback --raw -d voix --channels=1 --rate=48000 --format=s16le --latency-msec=40 &
 feed=$!
 trap 'kill "$feed" 2>/dev/null || true; adb emu kill || true; pulseaudio --kill || true' EXIT
 stage_log="$out/measure.log"
-node tests/audio-p0/record.mjs emulator "$inputs" "$results" "$@" 2>&1 | tee "$stage_log"
+node tests/audio-p0/record.mjs emulator "$inputs" "$results" 2>&1 | tee "$stage_log"
