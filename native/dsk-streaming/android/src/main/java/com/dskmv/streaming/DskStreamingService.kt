@@ -32,11 +32,18 @@ class DskStreamingService : Service() {
 
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT
+        val cameraActive = intent?.getBooleanExtra(EXTRA_CAMERA_ACTIVE, false) ?: false
+        val mediaPlaybackActive = intent?.getBooleanExtra(EXTRA_MEDIA_PLAYBACK_ACTIVE, false) ?: false
+        val liveActive = intent?.getBooleanExtra(EXTRA_LIVE_ACTIVE, false) ?: false
         try {
-            startAsForeground(buildNotification(title, text))
+            startAsForeground(buildNotification(title, text), cameraActive, mediaPlaybackActive, liveActive)
             acquireSessionLocks()
             isRunning = true
-            DskNativeDiagnostics.append(this, "INFO", "Service LIVE démarré", null)
+            DskNativeDiagnostics.append(
+                this, "INFO",
+                "Service Android démarré camera=$cameraActive mediaPlayback=$mediaPlaybackActive live=$liveActive",
+                null
+            )
             return START_STICKY
         } catch (error: Exception) {
             DskNativeDiagnostics.append(this, "FATAL", "Échec démarrage service LIVE", error)
