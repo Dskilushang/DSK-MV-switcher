@@ -30,11 +30,19 @@ class DskStreamingService : Service() {
             return START_NOT_STICKY
         }
 
-        val title = intent?.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
-        val text = intent?.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT
-        val cameraActive = intent?.getBooleanExtra(EXTRA_CAMERA_ACTIVE, false) ?: false
-        val mediaPlaybackActive = intent?.getBooleanExtra(EXTRA_MEDIA_PLAYBACK_ACTIVE, false) ?: false
-        val liveActive = intent?.getBooleanExtra(EXTRA_LIVE_ACTIVE, false) ?: false
+        if (intent == null) {
+            // The WebView owns the current capture/playback graph. A sticky
+            // service restart without that graph must not advertise a false ON AIR state.
+            DskNativeDiagnostics.append(this, "WARNING", "Service relancé sans état de production ; arrêt sécurisé")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        val title = intent.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
+        val text = intent.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT
+        val cameraActive = intent.getBooleanExtra(EXTRA_CAMERA_ACTIVE, false)
+        val mediaPlaybackActive = intent.getBooleanExtra(EXTRA_MEDIA_PLAYBACK_ACTIVE, false)
+        val liveActive = intent.getBooleanExtra(EXTRA_LIVE_ACTIVE, false)
         try {
             startAsForeground(buildNotification(title, text), cameraActive, mediaPlaybackActive, liveActive)
             acquireSessionLocks()
@@ -44,7 +52,7 @@ class DskStreamingService : Service() {
                 "Service Android démarré camera=$cameraActive mediaPlayback=$mediaPlaybackActive live=$liveActive",
                 null
             )
-            return START_STICKY
+            return START_NOT_STICKY
         } catch (error: Exception) {
             DskNativeDiagnostics.append(this, "FATAL", "Échec démarrage service LIVE", error)
             throw error
