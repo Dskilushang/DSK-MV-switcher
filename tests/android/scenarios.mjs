@@ -56,24 +56,36 @@ export async function configure(page, scenario, clip) {
     await page.locator('input[accept="video/*"]').setInputFiles({ name: 'portrait.webm', mimeType: 'video/webm', buffer: clip });
     await press(page, 'BOUCLE OFF');
     await press(page, 'LECTURE');
+    // The historical process matrix isolates a muted video decoder. MEDIA
+    // now auto-routes; explicitly undo that patch for this control only.
+    await page.getByText('CH 8 CONNECTÉ', { exact: true }).waitFor();
+    await press(page, 'DÉCONNECTER');
     await press(page, 'ENVOYER MEDIA VERS PVW');
     await page.waitForFunction(() => document.querySelector('#media-player').currentTime > 0);
   }
   if (!scenario.audio) return {};
   await press(page, 'AUDIO');
-  await press(page, 'ACTIVER LE MOTEUR');
-  await page.getByText(/Moteur actif/).waitFor();
-  for (const id of [1, 2]) {
-    const input = page.getByLabel(`Entrée audio du canal ${id}`);
-    const count = await input.locator('option').count() - 1;
-    assert.ok(count > 0, 'no audio input');
-    await input.selectOption({ index: Math.min(count, id) });
-    await page.getByRole('article').nth(id - 1).getByText('CONNECTER', { exact: true }).evaluate(b => b.click());
-    await page.getByText(`CH ${id} connecté`, { exact: true }).waitFor();
+  if (scenario.camera) {
+    await page.getByText('CH 1 connecté', { exact: true }).waitFor();
+  } else {
+    await press(page, 'ACTIVER LE MOTEUR');
+    await page.getByText(/Moteur actif/).waitFor();
+    await page.getByLabel('Entrée audio du canal 1').selectOption('default');
+    await page.getByRole('article').first().getByText('CONNECTER', { exact: true }).evaluate(b => b.click());
+    await page.getByText('CH 1 connecté', { exact: true }).waitFor();
+  }
+  // The AVD has one virtual microphone. Its speakerphone alias isn't a
+  // second source. The Linux comparison has an independent fake input.
+  if (!scenario.singleMic) {
+    await page.getByLabel('Entrée audio du canal 2').selectOption({ label: 'Fake Audio Input 1' });
+    await page.getByRole('article').nth(1).getByText('CONNECTER', { exact: true }).evaluate(b => b.click());
+    await page.getByText('CH 2 connecté', { exact: true }).waitFor();
   }
   if (scenario.monitor) {
     await press(page, 'ÉCOUTE LOCALE · OFF');
-    await button(page, 'ÉCOUTE LOCALE · ON').waitFor();
+    await page.getByText(/Écoute locale bloquée/).waitFor();
+    await press(page, 'Masquer le message');
+    await button(page, 'ÉCOUTE LOCALE · OFF').waitFor();
   }
   await press(page, 'Fermer le mixeur');
   if (scenario.rec) {
@@ -115,8 +127,8 @@ export async function finish(page, scenario) {
   const mode = await page.locator('#program-canvas').getAttribute('data-mode');
   assert.equal(mode, scenario.rec ? 'recording' : scenario.audio ? 'covered' : 'monitor');
   if (scenario.audio) {
-    assert.equal(await page.getByRole('article').getByText('DÉCONNECTER', { exact: true }).count(), 2);
-    await button(page, `ÉCOUTE LOCALE · ${scenario.monitor ? 'ON' : 'OFF'}`).waitFor();
+    assert.equal(await page.getByRole('article').getByText('DÉCONNECTER', { exact: true }).count(), scenario.singleMic ? 1 : 2);
+    await button(page, 'ÉCOUTE LOCALE · OFF').waitFor();
     await press(page, 'Fermer le mixeur');
   }
   if (scenario.rec) {
@@ -154,7 +166,7 @@ export function verify(scenario, state, errors) {
   assert.deepEqual([...errors, ...state.errors], []);
   if (scenario.camera) assert.ok(state.cam?.[2] > 0);
   if (scenario.media) assert.deepEqual(state.media, [576, 1024, true, false, true]);
-  if (scenario.audio) assert.deepEqual(state.audio?.slice(0, 2), ['running', 2]);
+  if (scenario.audio) assert.deepEqual(state.audio?.slice(0, 2), ['running', scenario.singleMic ? 1 : 2]);
   if (scenario.rec) assert.ok(state.rec?.[0] === 1 && state.rec[1] > 0, 'REC not saved');
 }
 

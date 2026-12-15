@@ -142,7 +142,7 @@ try {
     await control();
   } else {
     assert.equal(process.env.P0_MODE, 'matrix');
-    for (const scenario of scenarios) await run(scenario);
+    for (const scenario of scenarios) await run({ ...scenario, singleMic: true });
   }
 } catch (error) {
   // Include enough emulator-only context to diagnose incomplete trials.

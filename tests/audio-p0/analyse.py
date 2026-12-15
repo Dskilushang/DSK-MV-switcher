@@ -1,0 +1,129 @@
+"""Identify recordings in real REC files, not via meters or a track count."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+
+
+INPUT, OUT = map(Path, sys.argv[1:])
+SESSION = json.loads((OUT / 'session.json').read_text())
+
+
+def pcm(path):
+    data = subprocess.check_output([os.getenv('FFMPEG', 'ffmpeg'), '-nostdin', '-v', 'error',
+                                    '-xerror', '-i', path, '-map', '0:a:0', '-ar', '48000',
+                                    '-ac', '2', '-f', 'f32le', '-'])
+    return np.frombuffer(data, '<f4').reshape(-1, 2).astype(float)
+
+
+def db(x):
+    return np.round(20 * np.log10(np.maximum(x, 1e-8)), 2).tolist()
+
+
+def rms(x):
+    return db(np.sqrt(np.mean(x ** 2, axis=0)))
+
+
+def reduce_rate(x):
+    # Six-sample means for matching only. Levels and clipping use the full PCM.
+    return x[:len(x) // 6 * 6].reshape(-1, 6, 2).mean(axis=1)
+
+
+def match(rec, source):
+    """Search a recording for each 250ms REC block, independently of start time."""
+    width = 2000  # 8 kHz
+    nfft = 1 << (len(source) + width).bit_length()
+    spectrum = np.fft.rfft(source, n=nfft)
+    cumulative = np.cumsum(np.r_[0., source ** 2])
+    energy = cumulative[width:] - cumulative[:-width]
+    # Ignore reference silence (< −80 dBFS RMS), including the quiet tail of
+    # the orchestra: subtracting nearly equal cumulative energies is unstable.
+    power_floor = width * 1e-8
+    norms = np.sqrt(np.where(energy > power_floor, energy, np.inf))
+    rho, gains = [], []
+    for i in range(800, len(rec) - width - 800, width):
+        block = rec[i:i + width]
+        if block @ block < power_floor:
+            rho.append(0.)
+            continue
+        cross = np.fft.irfft(spectrum * np.conj(np.fft.rfft(block, n=nfft)), n=nfft)[:len(energy)]
+        scores = cross / (norms * np.linalg.norm(block))
+        index = scores.argmax()
+        rho.append(scores[index])
+        if scores[index] >= 0.7:
+            gains.append(db(np.linalg.norm(block) / norms[index]))
+    if max(rho) > 1.00001:
+        raise ValueError('Corrélation hors limites')
+    return {'median': round(float(np.median(rho)), 3), 'best': round(float(max(rho)), 3),
+            'gainDb': round(float(np.median(gains)), 2) if gains else None}
+
+
+speech = reduce_rate(pcm(INPUT / 'speech.wav'))[:, 0]
+strings = reduce_rate(pcm(INPUT / 'strings.ogg'))
+video = reduce_rate(pcm(INPUT / 'friday.mp4'))
+results, failures = {}, []
+
+
+def check(condition, message):
+    if not condition:
+        failures.append(message)
+
+
+for name in ['cam1', 'video', 'audio', 'monitor-on', 'monitor-off', 'master50', 'mix', 'stereo']:
+    path = OUT / f'{name}.webm'
+    meta = json.loads(subprocess.check_output([os.getenv('FFPROBE', 'ffprobe'), '-v', 'error',
+        '-show_entries', 'stream=codec_type,codec_name,channels,sample_rate:packet=stream_index,pts_time',
+        '-of', 'json', path]))
+    streams = meta['streams']
+    audio, = [i for i, s in enumerate(streams) if s['codec_type'] == 'audio']
+    check(len(streams) == 2 and streams[1 - audio]['codec_type'] == 'video', f'{name}: vidéo')
+    track = streams[audio]
+    check((track['codec_name'], track['channels'], track['sample_rate']) == ('opus', 2, '48000'), f'{name}: piste')
+    times = [float(p['pts_time']) for p in meta['packets'] if p['stream_index'] == audio]
+    pcm48 = pcm(path)
+    check(len(pcm48) > 48000 and np.isfinite(pcm48).all(), f'{name}: PCM')
+    check(np.min(np.diff(times)) > 0, f'{name}: horodatage audio')
+    result = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+              'seconds': round(len(pcm48) / 48000, 3), 'rms': rms(pcm48),
+              'peak': db(np.abs(pcm48).max(axis=0)), 'fullScale': int(np.sum(abs(pcm48) >= 1)),
+              'maxPacketGapMs': round(max(np.diff(times)) * 1000, 2)}
+    check(not result['fullScale'], f'{name}: pleine échelle')
+    rec = reduce_rate(pcm48)
+    if name in ['cam1', 'mix', 'stereo']:
+        result['voice'] = match(rec[:, 0], speech)
+        check(result['voice']['best'] > (0.5 if name == 'mix' else 0.65), f'{name}: voix non identifiée')
+        if name == 'cam1':
+            check(result['voice']['median'] > 0.55, 'CAM 1 : voix intermittente ou absente')
+    if name == 'stereo':
+        result['musicRight'] = match(rec[:, 1], strings.sum(axis=1))
+        result['opposite'] = [match(rec[:, 1], speech)['median'], match(rec[:, 0], strings.sum(axis=1))['median']]
+        check(result['voice']['median'] > result['opposite'][0] + 0.25, 'PAN voix à gauche non confirmé')
+        check(result['musicRight']['median'] > max(0.7, result['opposite'][1] + 0.25), 'PAN orchestre à droite non confirmé')
+    elif name != 'cam1':
+        ref = video if name == 'video' else strings
+        matches = [match(rec[:, i], ref[:, i]) for i in range(2)]
+        result['media'] = matches
+        check(min(m['median'] for m in matches) > (0.45 if name == 'mix' else 0.7), f'{name}: MEDIA non identifié')
+        if name != 'mix':
+            gain = -6.02 if name == 'master50' else 0
+            check(all(m['gainDb'] is not None and abs(m['gainDb'] - gain) < 1 for m in matches), f'{name}: gain')
+    if SESSION['mode'] == 'emulator':
+        # A separate PulseAudio null sink, never the one feeding the microphone.
+        raw = np.fromfile(OUT / f'{name}.raw', dtype='<i2').reshape(-1, 2) / 32768.
+        check(len(raw) > 48000, f'{name}: retour système non mesuré')
+        result['sinkRms'] = rms(raw) if len(raw) else None
+        if len(raw) > 48000:
+            level = rms(raw[24000:-12000])
+            check(min(level) > -75 if name == 'monitor-on' else max(level) < -65,
+                  f'{name}: écoute non confirmée ({level})')
+    print(f'::notice title=PCM {name}::{json.dumps(result)}', flush=True)
+    results[name] = result
+
+report = {'mode': SESSION['mode'], 'build': SESSION['build'], 'measurements': results, 'failures': failures}
+(OUT / 'measurements.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+if failures:
+    raise SystemExit('Contrôles non validés : ' + '; '.join(failures))

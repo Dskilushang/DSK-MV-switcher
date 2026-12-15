@@ -1,0 +1,37 @@
+# Audio P0 · contrôle avec des enregistrements
+
+Aucun média n’est embarqué dans l’application. `fixtures.py` vérifie le SHA-256 des trois fichiers publics avant utilisation. Les WebM de test sont de courts extraits lus, mixés et réencodés par la régie.
+
+- **CAM 1** : Marion Bryce, *The Ashiel Mystery*, ch. XVI, lecture de **Garth Comira**, extrait LibriSpeech SLR12, [source et attribution](https://github.com/librosa/data/blob/d151e0470d92f6bd3c8822e0f255e4376bdf6184/audio/5703-47212-0000.toml), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Ogg mono converti en WAV mono 48 kHz, amplitude ×0,5. La voix est enregistrée, mais **le micro est virtuel** : fichier de capture Chrome ou source PulseAudio dédiée à l’émulateur Android.
+- **MEDIA vidéo** : [friday.mp4](https://github.com/mdn/interactive-examples/blob/13024db581b08fae11a0ca229497198b9b0534e7/live-examples/media/cc0-videos/friday.mp4), MDN interactive examples, CC0. Fichier vidéo avec sa propre bande-son AAC, non remplacée par un oscillateur.
+- **MEDIA audio** : Johannes Brahms, *Hungarian Dance number 5*, interprétation **US Army Strings**, [source et attribution](https://github.com/librosa/data/blob/d151e0470d92f6bd3c8822e0f255e4376bdf6184/audio/Hungarian_Dance_number_5_-_Allegro_in_F_sharp_minor_(string_orchestra).toml), domaine public (PDM 1.0). Ogg Vorbis stéréo inchangé.
+
+## Lecture des résultats
+
+Chaque dossier de campagne contient `session.json` (identité, état des pistes, niveaux instantanés de la régie), les REC bruts de ce banc et, si l’analyse a pu aboutir, `measurements.json` (PCM décodé par FFmpeg et liste `failures`). La présence d’un fichier ou d’une piste `live` n’est pas un succès. Vérifier le statut du job et les résultats de chaque prise.
+
+| REC | Ce qui est recherché |
+|---|---|
+| `cam1` | voix seule, entrée CH1 après activation de la caméra, retour local refusé |
+| `video` | les deux canaux du MP4 envoyé au programme, audio sur CH8 |
+| `audio`, `monitor-on`, `monitor-off` | orchestre seul pendant le cycle écoute OFF / ON / OFF, gain REC inchangé par rapport au passage correspondant de la source |
+| `master50` | orchestre avec Master à 50 %, soit environ −6,02 dB |
+| `mix` | voix et orchestre (gain CH8 à 50 %) en même temps, retour coupé à l’ouverture du micro |
+| `stereo` | PAN extrêmes, voix à gauche, orchestre à droite, Master à 50 % |
+
+`rms` et `peak` sont les niveaux en dBFS par canal. `fullScale` compte les échantillons flottants atteignant ou dépassant l’unité (48 kHz). `maxPacketGapMs` décrit les horodatages audio. Pour identifier un enregistrement, on cherche dans sa référence les passages les plus corrélés aux fenêtres de REC de 250 ms (moyennes par groupes de six échantillons, 8 kHz). `median` et `best` sont des corrélations normalisées, pas des notes de qualité. `gainDb` est le rapport des niveaux des fenêtres corrélées à au moins 0,7 ; il ne représente le gain du Master que pour une source isolée, sans modification du PAN ni changement du nombre de canaux.
+
+Dans Chrome, une sonde passive vérifie le retour numérique, l’unicité de la sortie, l’absence de cycle dans les connexions observées et l’identité de la piste PGM fournie à REC. Dans l’émulateur, aucun remplacement des API de la WebView : le test récupère les fichiers `Movies/DSK-MV` et mesure le retour de l’émulateur sur un second périphérique virtuel. Les sorties sont isolées de l’entrée : **ce test ne reproduit pas le Larsen acoustique**, ni le bruit d’un micro ou d’un casque physique. Aucun test automatique ne certifie une absence de grésillement à l’écoute.
+
+## Rejouer le banc navigateur
+
+Depuis la racine après `npm ci && npm run build`, avec Chrome, Python 3 + NumPy, FFmpeg et FFprobe. `CHROME_PATH`, `FFMPEG` et `FFPROBE` permettent de préciser les exécutables. Si `GITHUB_SHA` et `GITHUB_RUN_ID` sont définis, garder les mêmes valeurs pour la compilation et les tests.
+
+```sh
+travail=$(mktemp -d)
+python3 tests/audio-p0/fixtures.py "$travail/entrees"
+node tests/audio-p0/record.mjs browser "$travail/entrees" "$travail/chrome"
+python3 tests/audio-p0/analyse.py "$travail/entrees" "$travail/chrome"
+```
+
+Le script émulateur est réservé à une VM GitHub jetable. Ne jamais l’exécuter sur le téléphone de référence.
