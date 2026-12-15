@@ -422,9 +422,15 @@ class DskStreamingPlugin : Plugin() {
     fun startBackgroundService(call: PluginCall) {
         val title = call.getString("title") ?: DskStreamingService.DEFAULT_TITLE
         val text = call.getString("text") ?: DskStreamingService.DEFAULT_TEXT
+        val cameraActive = call.getBoolean("cameraActive") ?: false
+        val mediaPlaybackActive = call.getBoolean("mediaPlaybackActive") ?: false
+        val liveActive = call.getBoolean("liveActive") ?: false
         val intent = Intent(context, DskStreamingService::class.java).apply {
             putExtra(DskStreamingService.EXTRA_TITLE, title)
             putExtra(DskStreamingService.EXTRA_TEXT, text)
+            putExtra(DskStreamingService.EXTRA_CAMERA_ACTIVE, cameraActive)
+            putExtra(DskStreamingService.EXTRA_MEDIA_PLAYBACK_ACTIVE, mediaPlaybackActive)
+            putExtra(DskStreamingService.EXTRA_LIVE_ACTIVE, liveActive)
         }
 
         try {
@@ -433,7 +439,7 @@ class DskStreamingPlugin : Plugin() {
             } else {
                 context.startService(intent)
             }
-            call.resolve(JSObject().put("started", true))
+            call.resolve(JSObject().put("started", true).put("cameraActive", cameraActive).put("mediaPlaybackActive", mediaPlaybackActive).put("liveActive", liveActive))
         } catch (error: Exception) {
             call.reject("Impossible de démarrer le service LIVE en arrière-plan", error)
         }
