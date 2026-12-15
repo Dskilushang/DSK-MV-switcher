@@ -433,11 +433,11 @@ export default function App() {
   const production = useRef({ appHadLive: isLive, appHadRecording: isRecording });
   production.current = { appHadLive: isLive, appHadRecording: isRecording };
 
-  const syncAndroidBackgroundService = async (overrides: {
+  async function syncAndroidBackgroundService(overrides: {
     cameraActive?: boolean;
     mediaPlaybackActive?: boolean;
     liveActive?: boolean;
-  } = {}) => {
+  } = {}) {
     if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
     const state = {
       cameraActive: overrides.cameraActive ?? isCameraRequested,
@@ -459,7 +459,7 @@ export default function App() {
       ...state
     });
     recordDiagnostic('info', 'background', 'Service de production Android synchronisé', state);
-  };
+  }
 
   const backgroundServiceEffectMounted = useRef(false);
   useEffect(() => {
