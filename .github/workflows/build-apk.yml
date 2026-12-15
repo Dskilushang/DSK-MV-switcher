@@ -482,16 +482,50 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 20
-      - name: Préparer le microphone virtuel et les références publiques
+      - name: Identifier l’étape externe interrompue avant la répétition
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          python3 - <<'PY'
+          import subprocess, io, zipfile, os, re
+          path = 'repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/49651960196/logs'
+          raw = subprocess.run(['gh','api',path],capture_output=True).stdout
+          if zipfile.is_zipfile(io.BytesIO(raw)):
+              z = zipfile.ZipFile(io.BytesIO(raw))
+              data = b'\n'.join(z.read(n) for n in z.namelist() if n.endswith('.txt'))
+              pattern = rb'HTTP (?:Error )?[45]\d\d|urllib\.error\.[a-zA-Z]+|TimeoutError|npm (?:ERR!|error) code \w+|Failed to fetch|No matching distribution|CalledProcessError|fixtures\.py", line \d+'
+              print('::notice title=Préparation précédente (aucune capture)::' + str(sorted(set(re.findall(pattern, data)))[:10]))
+          PY
+      - name: Récupérer les références déjà archivées et vérifiées de la série A
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          trap 'echo "::error title=Références::ligne $LINENO"' ERR
+          cd "$RUNNER_TEMP"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16929679837/zip" > earlier.zip
+          echo 'f15b39769dec8bbd2653651d00440c9c11f5d45259906506df63cc258e59cae0  earlier.zip' | sha256sum -c
+          unzip -q earlier.zip -d earlier
+          (cd earlier && sha256sum -c SHA256SUMS.txt)
+          for f in phases.mjs record.mjs emulator.sh tone.py levels.py; do cmp "earlier/protocol/$f" "$GITHUB_WORKSPACE/tests/audio-p0/$f"; done
+          mkdir recordings
+          cp earlier/inputs/{speech.wav,strings.ogg} recordings/
+      - name: Préparer uniquement les outils du banc
+        shell: bash
+        run: |
+          trap 'echo "::error title=Dépendances du banc::ligne $LINENO"' ERR
           npm ci --ignore-scripts
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y ffmpeg pulseaudio pulseaudio-utils xvfb xauth
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y ffmpeg pulseaudio pulseaudio-utils xvfb xauth
           python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
-          export PYTHONPATH="$RUNNER_TEMP/python"
-          echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
-          python3 tests/audio-p0/fixtures.py "$RUNNER_TEMP/recordings"
+          echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
+      - name: Confirmer l’identité des trois signaux et inventorier les PTS de la série A
+        shell: bash
+        run: |
+          trap 'echo "::error title=Références audio::ligne $LINENO"' ERR
           python3 tests/audio-p0/tone.py "$RUNNER_TEMP/recordings"
+          (cd "$RUNNER_TEMP/recordings" && sha256sum -c ../earlier/proof/inputs.sha256)
+          python3 tests/audio-p0/packets.py "$RUNNER_TEMP/earlier" "$RUNNER_TEMP/opus" earlier
           dest="$RUNNER_TEMP/results"
           mkdir -p "$dest/inputs" "$dest/protocol"
           cp "$RUNNER_TEMP/recordings/"{speech.wav,strings.ogg} "$dest/inputs/"
@@ -543,8 +577,8 @@ jobs:
           persist-credentials: false
       - name: Installer les décodeurs
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y ffmpeg
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y ffmpeg
           python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
           echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
       - name: Télécharger les captures actuelles, précédentes et les mesures du build
