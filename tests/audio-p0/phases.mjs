@@ -106,7 +106,7 @@ export async function continuity({ p, out, android, results, adb, notice, button
       if (mic) stops.push(captureOutput(key + '-feed', 'voix.monitor', 1));
     }
     try {
-      await Promise.all([delay(5700), p.waitForFunction(({ lastId, recording, listening }) => {
+      await Promise.all([delay(key.startsWith('mix-') ? 4400 : 5700), p.waitForFunction(({ lastId, recording, listening }) => {
         const events = JSON.parse(localStorage.getItem('dsk-mv-diagnostics-v1'));
         return events.some(e => e.id > lastId && e.category === 'audio-meter' && e.details.recording === recording
           && e.details.output?.enabled === listening);

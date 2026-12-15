@@ -454,7 +454,49 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+  verifier-interruption:
+    name: 'Vérifier la fin de piste et les deux fichiers de la répétition interrompue'
+    if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'verification-v05' && github.repository == 'Dskilushang/DSK-MV-switcher' && github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Relire le ZIP interrompu 49652861625 sans le modifier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16933186911/zip" > partial.zip
+          echo '34a6bc8d943574caae3422de7d5fe782a4a4ef76564daa47f8fe0ec3fbb488c4  partial.zip' | sha256sum -c
+          unzip -q partial.zip -d partial
+          (cd partial && sha256sum -c SHA256SUMS.txt)
+          jq -c '.windows["mix-after"] | [.start,.end]' partial/android/session.json | sed 's/^/::notice title=Position finale du lecteur::/'
+      - name: Mesurer la durée, inspecter les erreurs et les WebM effectivement extraits
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/stop.txt"
+          trap 'echo "::error title=Interruption::ligne=$LINENO $(tail -c 550 "$log" | tr "\n" " ")"' ERR
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y ffmpeg
+          python3 -m pip install --target "$RUNNER_TEMP/python" numpy==2.2.6
+          PYTHONPATH="$RUNNER_TEMP/python" python3 tests/audio-p0/interrupted.py "$RUNNER_TEMP/partial" "$RUNNER_TEMP/duration" 2>&1 | tee "$log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: DSK-MV-v05-Repetition-interrompue-49652861625
+          path: ${{ runner.temp }}/duration/
+          if-no-files-found: warn
+          retention-days: 90
+
   verification-v05:
+    needs: verifier-interruption
     name: 'Audio v05 · avant, pendant et après REC sur le même APK'
     if: github.event_name == 'workflow_dispatch' && inputs.android_p0 == 'verification-v05' && github.repository == 'Dskilushang/DSK-MV-switcher' && github.ref == 'refs/heads/arena/1421d9ef-dsk-mv-switcher'
     runs-on: ubuntu-24.04
@@ -482,20 +524,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 20
-      - name: Identifier l’étape externe interrompue avant la répétition
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY'
-          import subprocess, io, zipfile, os, re
-          path = 'repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/49651960196/logs'
-          raw = subprocess.run(['gh','api',path],capture_output=True).stdout
-          if zipfile.is_zipfile(io.BytesIO(raw)):
-              z = zipfile.ZipFile(io.BytesIO(raw))
-              data = b'\n'.join(z.read(n) for n in z.namelist() if n.endswith('.txt'))
-              pattern = rb'HTTP (?:Error )?[45]\d\d|urllib\.error\.[a-zA-Z]+|TimeoutError|npm (?:ERR!|error) code \w+|Failed to fetch|No matching distribution|CalledProcessError|fixtures\.py", line \d+'
-              print('::notice title=Préparation précédente (aucune capture)::' + str(sorted(set(re.findall(pattern, data)))[:10]))
-          PY
       - name: Récupérer les références déjà archivées et vérifiées de la série A
         shell: bash
         env:
@@ -507,7 +535,10 @@ jobs:
           echo 'f15b39769dec8bbd2653651d00440c9c11f5d45259906506df63cc258e59cae0  earlier.zip' | sha256sum -c
           unzip -q earlier.zip -d earlier
           (cd earlier && sha256sum -c SHA256SUMS.txt)
-          for f in phases.mjs record.mjs emulator.sh tone.py levels.py; do cmp "earlier/protocol/$f" "$GITHUB_WORKSPACE/tests/audio-p0/$f"; done
+          for f in record.mjs emulator.sh tone.py levels.py; do cmp "earlier/protocol/$f" "$GITHUB_WORKSPACE/tests/audio-p0/$f"; done
+          # Shorten only the minimum observation of the mix to stay inside the same Ogg.
+          # Every fresh-meter, speaker, REC, time and correlation check remains mandatory.
+          diff -u earlier/protocol/phases.mjs <(sed "s/delay(key.startsWith('mix-') ? 4400 : 5700)/delay(5700)/" "$GITHUB_WORKSPACE/tests/audio-p0/phases.mjs")
           mkdir recordings
           cp earlier/inputs/{speech.wav,strings.ogg} recordings/
       - name: Préparer uniquement les outils du banc
