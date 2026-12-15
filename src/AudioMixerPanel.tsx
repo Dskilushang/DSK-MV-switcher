@@ -7,7 +7,7 @@ import { recordDiagnostic } from './services/diagnostics';
 import { mediaPlaybackState } from './audio/mediaFile';
 
 export type AudioMixerHandle = {
-  connectCameraMic: (session: AbortSignal) => void;
+  connectCameraMic: (session: AbortSignal) => Promise<void>;
   connectMedia: (channel: number, element: HTMLMediaElement, auto: boolean, signal: AbortSignal) => Promise<number | null>;
   mediaPlaying: () => void;
   disconnectMedia: () => void;
@@ -482,7 +482,7 @@ export default forwardRef<AudioMixerHandle, AudioMixerPanelProps>(function Audio
   }, camera);
 
   useImperativeHandle(ref, () => ({
-    connectCameraMic: (session) => { void connectChannel(1, session); },
+    connectCameraMic: (session) => connectChannel(1, session),
     async connectMedia(channel, element, auto, signal) {
       const engine = await ensureEngine();
       if (signal.aborted || engine !== engineRef.current) return null;
