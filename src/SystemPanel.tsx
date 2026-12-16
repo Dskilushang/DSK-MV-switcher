@@ -112,6 +112,7 @@ export default function SystemPanel(props: SystemPanelProps) {
   const [orientation, setOrientation] = useState('Non détectée');
   const [diagnosticEntries, setDiagnosticEntries] = useState<DiagnosticEntry[]>([]);
   const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
+  const [isCopyingDiagnostics, setIsCopyingDiagnostics] = useState(false);
   const [diagnosticsExportMessage, setDiagnosticsExportMessage] = useState('');
   const [nativeLog, setNativeLog] = useState('');
   const showDiagnostics = open && activeTab === 'diagnostics';
@@ -135,6 +136,57 @@ export default function SystemPanel(props: SystemPanelProps) {
     });
     return () => { cancelled = true; };
   }, [showDiagnostics]);
+
+  const copyDiagnostics = async () => {
+    if (isCopyingDiagnostics) return;
+    setIsCopyingDiagnostics(true);
+    setDiagnosticsExportMessage('');
+    try {
+      let latestNativeLog = nativeLog;
+      if (Capacitor.getPlatform() === 'android') {
+        const result = await DskStreaming.getNativeCrashLog();
+        latestNativeLog = result.content;
+        setNativeLog(result.content);
+      }
+      const report = [
+        'DSK-MV — RAPPORT DE DIAGNOSTIC',
+        `Généré le : ${new Date().toISOString()}`,
+        `Build : ${BUILD_RUN || 'inconnu'} · Commit : ${BUILD_COMMIT || 'inconnu'}`,
+        '',
+        'ÉTAT ANDROID',
+        JSON.stringify(getAndroidProcessReport(), null, 2),
+        '',
+        'JOURNAL NATIF ANDROID',
+        latestNativeLog || '(aucun événement natif conservé)',
+        '',
+        'ÉVÉNEMENTS WEB / APPLICATION',
+        ...getDiagnosticEntries().map((entry) => [
+          `${entry.timestamp} [${entry.level.toUpperCase()}] ${entry.category} — ${entry.message}`,
+          entry.details ? `  Détails: ${JSON.stringify(entry.details)}` : ''
+        ].filter(Boolean).join('\n'))
+      ].join('\n');
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(report);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = report;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand('copy');
+        textarea.remove();
+        if (!copied) throw new Error('Le presse-papiers Android a refusé la copie.');
+      }
+      setDiagnosticsExportMessage('Rapport texte complet copié. Collez-le directement dans ChatGPT.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setDiagnosticsExportMessage('Échec de la copie : ' + message);
+    } finally {
+      setIsCopyingDiagnostics(false);
+    }
+  };
 
   const downloadDiagnostics = async () => {
     if (isExportingDiagnostics) return;
@@ -354,7 +406,8 @@ export default function SystemPanel(props: SystemPanelProps) {
                   {BUILD_COMMIT && <p className="text-[9px] text-sky-300" title={BUILD_COMMIT}>COMMIT · {BUILD_COMMIT.slice(0, 12)}</p>}
                   <p className="mt-1 text-[9px] text-slate-400">{diagnosticEntries.length} événement(s) conservé(s) localement · erreurs et cycle de vie inclus</p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={() => void copyDiagnostics()} disabled={isCopyingDiagnostics} className="rounded bg-emerald-700 px-3 py-2 text-[9px] font-black text-white disabled:cursor-wait disabled:opacity-50">{isCopyingDiagnostics ? "COPIE…" : "COPIER LES LOGS"}</button>
                   <button onClick={() => void downloadDiagnostics()} disabled={isExportingDiagnostics} className="rounded bg-sky-700 px-3 py-2 text-[9px] font-black text-white disabled:cursor-wait disabled:opacity-50">{isExportingDiagnostics ? "EXPORT…" : "EXPORTER JSON"}</button>
                   <button onClick={() => {
                     clearDiagnostics();

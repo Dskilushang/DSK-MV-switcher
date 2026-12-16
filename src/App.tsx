@@ -243,6 +243,7 @@ export default function App() {
 
   // --- CAMÉRAS & AUDIO ---
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [isCameraRequested, setIsCameraRequested] = useState(false);
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'requesting' | 'active' | 'error'>('idle');
   const [cameraError, setCameraError] = useState('');
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -419,6 +420,33 @@ export default function App() {
   const production = useRef({ appHadLive: isLive, appHadRecording: isRecording });
   production.current = { appHadLive: isLive, appHadRecording: isRecording };
 
+  const syncAndroidBackgroundService = async (overrides: {
+    cameraActive?: boolean;
+    mediaPlaybackActive?: boolean;
+    liveActive?: boolean;
+  } = {}) => {
+    if (Capacitor.getPlatform() !== 'android') return;
+    const cameraActive = overrides.cameraActive ?? isCameraRequested;
+    const liveActive = overrides.liveActive ?? isLive;
+    const mediaPlaybackActive = overrides.mediaPlaybackActive ?? false;
+    if (!cameraActive && !liveActive && !mediaPlaybackActive) {
+      await DskStreaming.stopBackgroundService();
+      return;
+    }
+    const result = await DskStreaming.startBackgroundService({
+      title: liveActive ? 'DSK-MV — LIVE actif' : 'DSK-MV — Production active',
+      text: [cameraActive ? 'CAM1' : '', mediaPlaybackActive ? 'MEDIA' : '', liveActive ? 'LIVE OBS' : ''].filter(Boolean).join(' · '),
+      cameraActive, mediaPlaybackActive, liveActive
+    });
+    if (cameraActive && result.started === false) {
+      throw new Error('Android a refusé le démarrage du service caméra ; la caméra reste au premier plan uniquement.');
+    }
+    recordDiagnostic('info', 'background', 'Service Android de production synchronisé', {
+      cameraActive, mediaPlaybackActive, liveActive, cameraPermission: result.cameraPermission,
+      microphonePermission: result.microphonePermission
+    });
+  };
+
   const releaseCamera = useCallback(() => {
     cameraSession.current?.abort();
     setCameraAudioError('');
@@ -439,7 +467,22 @@ export default function App() {
     cameraSession.current = session;
     const { signal } = session;
     setCameraStatus('requesting');
+    let microphoneGranted = true;
     try {
+      if (Capacitor.getPlatform() === 'android') {
+        const permissions = await DskStreaming.requestCam1Permissions();
+        microphoneGranted = permissions.microphoneGranted;
+        recordDiagnostic('info', 'camera-permission', 'Résultat des autorisations Android avant CAM1', permissions);
+        if (!permissions.cameraGranted) {
+          const denied = new Error("Autorisation Caméra refusée. Le service caméra n'a pas été démarré.");
+          denied.name = 'NotAllowedError';
+          throw denied;
+        }
+        if (!permissions.microphoneGranted) {
+          recordDiagnostic('warning', 'camera-permission', 'Microphone refusé ; CAM1 vidéo continue sans type service microphone');
+        }
+      }
+      if (signal.aborted) return;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' } },
         audio: false
@@ -462,6 +505,8 @@ export default function App() {
             remainingVideoTracks: stream.getVideoTracks().map((item) => ({ id: item.id, readyState: item.readyState, muted: item.muted, enabled: item.enabled }))
           });
           releaseCamera();
+          setIsCameraRequested(false);
+          void syncAndroidBackgroundService({ cameraActive: false }).catch(error => recordDiagnostic('warning', 'background', 'Service CAM1 non arrêté après fin de piste', error));
           setCameraStream(null);
           setCameraStatus('error');
           setCameraError('La caméra a interrompu son flux. Appuyez sur Réessayer.');
@@ -473,14 +518,31 @@ export default function App() {
           id: track.id, label: track.label, visibilityState: document.visibilityState
         }), { signal });
       });
+      // Keep camera service activation strictly after the Android permission result
+      // and successful getUserMedia resolution. A service rejection is diagnostic,
+      // never fatal to the foreground camera session.
+      try {
+        if (microphoneGranted) await mixerRef.current?.connectCameraMic(signal);
+        else recordDiagnostic('warning', 'audio-camera', 'Microphone CAM1 non connecté car la permission Android a été refusée');
+      } catch (error) {
+        recordDiagnostic('warning', 'audio-camera', 'Microphone CAM1 indisponible ; vidéo conservée', error);
+      }
+      if (signal.aborted) {
+        stopTracks();
+        return;
+      }
+      try {
+        await syncAndroidBackgroundService({ cameraActive: true });
+      } catch (error) {
+        recordDiagnostic('warning', 'background', 'Service caméra refusé ; CAM1 conservée au premier plan', error);
+      }
+      setIsCameraRequested(true);
       setCameraStream(stream);
       setCameraStatus('active');
-      // Autorisations successives dans la WebView : un refus du micro ne doit
-      // ni annuler la vidéo ni envoyer le son dans le lecteur de prévisualisation.
-      mixerRef.current?.connectCameraMic(signal);
     } catch (err) {
       if (signal.aborted) return;
       releaseCamera();
+      setIsCameraRequested(false);
       const error = err instanceof Error ? err : new Error("Échec de l'activation de la caméra.");
       const messages: Record<string, string> = {
         NotAllowedError: "Accès caméra refusé par Android. Vérifiez l'autorisation Caméra de l'application.",
@@ -496,6 +558,10 @@ export default function App() {
 
   const stopCamera = () => {
     releaseCamera();
+    setIsCameraRequested(false);
+    void syncAndroidBackgroundService({ cameraActive: false }).catch(error => {
+      recordDiagnostic('warning', 'background', 'Arrêt du service CAM1 impossible', error);
+    });
     setCameraStream(null);
     setCameraStatus('idle');
     setCameraError('');
@@ -1198,17 +1264,14 @@ export default function App() {
         await stopObsStream();
         setIsLive(false);
         if (isAndroid) {
-          await DskStreaming.stopBackgroundService();
-          recordDiagnostic('info', 'live', 'Service Android LIVE arrêté');
+          await syncAndroidBackgroundService({ liveActive: false });
+          recordDiagnostic('info', 'live', 'Service Android recalculé après arrêt LIVE');
         }
         setLiveMessage('Diffusion OBS arrêtée.');
       } else {
         if (isAndroid) {
           recordDiagnostic('info', 'live', 'Démarrage du service Android LIVE demandé');
-          await DskStreaming.startBackgroundService({
-            title: 'DSK-MV — LIVE actif',
-            text: 'Maintien de la session OBS en arrière-plan'
-          });
+          await syncAndroidBackgroundService({ liveActive: true });
           recordDiagnostic('info', 'live', 'Service Android LIVE démarré');
         }
 
@@ -1220,13 +1283,13 @@ export default function App() {
             recordDiagnostic('info', 'live', 'Diffusion OBS confirmée active');
             setLiveMessage('Diffusion OBS active.');
           } else {
-            if (isAndroid) await DskStreaming.stopBackgroundService();
+            if (isAndroid) await syncAndroidBackgroundService({ liveActive: false });
             setLiveMessage('OBS n’a pas confirmé le démarrage du direct.');
           }
         } catch (error) {
           if (isAndroid) {
             try {
-              await DskStreaming.stopBackgroundService();
+              await syncAndroidBackgroundService({ liveActive: false });
             } catch {
               setLiveMessage('Échec du démarrage OBS ; le service Android doit être arrêté manuellement.');
               return;

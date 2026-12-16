@@ -128,7 +128,13 @@ export interface DskStreamingPlugin extends Plugin {
   finishVideoRecording(): Promise<VideoRecordingFinishResult>;
   /** Delete an unfinished pending recording after an error. */
   abortVideoRecording(): Promise<{ aborted: boolean }>;
-  startBackgroundService(options?: BackgroundStreamOptions): Promise<{ started: boolean }>;
+  /** Request/check Android runtime permissions in direct response to the CAM1 user action. */
+  requestCam1Permissions(): Promise<{ cameraGranted: boolean; microphoneGranted: boolean }>;
+  startBackgroundService(options?: BackgroundStreamOptions & {
+    cameraActive?: boolean;
+    mediaPlaybackActive?: boolean;
+    liveActive?: boolean;
+  }): Promise<{ started: boolean; cameraPermission?: boolean; microphonePermission?: boolean }>;
   stopBackgroundService(): Promise<{ stopped: boolean }>;
   getBackgroundServiceStatus(): Promise<{ running: boolean }>;
   probeH264SurfaceEncoder(options?: H264EncoderProbeOptions): Promise<H264EncoderProbeResult>;

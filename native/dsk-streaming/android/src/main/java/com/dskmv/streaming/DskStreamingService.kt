@@ -5,7 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -30,36 +32,57 @@ class DskStreamingService : Service() {
             return START_NOT_STICKY
         }
 
-        val title = intent?.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
-        val text = intent?.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT
+        if (intent == null) {
+            DskNativeDiagnostics.append(this, "WARNING", "Service relancé sans état de production ; arrêt sécurisé")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        val title = intent.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
+        val text = intent.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT
+        val cameraActive = intent.getBooleanExtra(EXTRA_CAMERA_ACTIVE, false)
+        val mediaPlaybackActive = intent.getBooleanExtra(EXTRA_MEDIA_PLAYBACK_ACTIVE, false)
+        val liveActive = intent.getBooleanExtra(EXTRA_LIVE_ACTIVE, false)
+        val wasAlreadyRunning = isRunning
         try {
-            startAsForeground(buildNotification(title, text))
+            startAsForeground(buildNotification(title, text), cameraActive, mediaPlaybackActive, liveActive)
             acquireSessionLocks()
             isRunning = true
-            DskNativeDiagnostics.append(this, "INFO", "Service LIVE démarré", null)
-            return START_STICKY
+            DskNativeDiagnostics.append(this, "INFO", "Service Android démarré camera=$cameraActive mediaPlayback=$mediaPlaybackActive live=$liveActive")
+            return START_NOT_STICKY
         } catch (error: Exception) {
-            DskNativeDiagnostics.append(this, "FATAL", "Échec démarrage service LIVE", error)
-            throw error
+            DskNativeDiagnostics.append(this, "ERROR", "Démarrage/mise à jour du service refusé ; processus applicatif préservé", error)
+            if (!wasAlreadyRunning) {
+                isRunning = false
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
         }
     }
 
-    private fun startAsForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
-            )
-        } else {
+    private fun startAsForeground(notification: Notification, cameraActive: Boolean, mediaPlaybackActive: Boolean, liveActive: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification)
+            return
         }
+        if (cameraActive && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("CAMERA foreground-service type requested without CAMERA runtime permission")
+        }
+        var types = 0
+        if (mediaPlaybackActive) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (cameraActive) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && liveActive) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        }
+        // On Android 10+, use the explicit mask (including NONE). The two-arg
+        // overload can inherit every type in the manifest on platform releases.
+        startForeground(NOTIFICATION_ID, notification, types)
     }
 
     private fun buildNotification(title: String, text: String): Notification {
@@ -152,6 +175,9 @@ class DskStreamingService : Service() {
         const val ACTION_STOP = "com.dskmv.streaming.STOP"
         const val EXTRA_TITLE = "dsk_stream_title"
         const val EXTRA_TEXT = "dsk_stream_text"
+        const val EXTRA_CAMERA_ACTIVE = "dsk_camera_active"
+        const val EXTRA_MEDIA_PLAYBACK_ACTIVE = "dsk_media_playback_active"
+        const val EXTRA_LIVE_ACTIVE = "dsk_live_active"
         const val CHANNEL_ID = "dsk_mv_live"
         const val NOTIFICATION_ID = 7318
         const val STOP_REQUEST_CODE = 7319

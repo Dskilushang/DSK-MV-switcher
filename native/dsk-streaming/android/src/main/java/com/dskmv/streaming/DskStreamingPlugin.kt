@@ -26,9 +26,17 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.WebViewListener
 import com.getcapacitor.annotation.CapacitorPlugin
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
 import java.io.OutputStream
 
-@CapacitorPlugin(name = "DskStreaming")
+@CapacitorPlugin(
+    name = "DskStreaming",
+    permissions = [
+        Permission(alias = "camera", strings = [Manifest.permission.CAMERA]),
+        Permission(alias = "microphone", strings = [Manifest.permission.RECORD_AUDIO])
+    ]
+)
 class DskStreamingPlugin : Plugin() {
     private val videoRecordingLock = Any()
     private var videoRecordingUri: Uri? = null
@@ -105,6 +113,35 @@ class DskStreamingPlugin : Plugin() {
                 put("availableOutputTypes", org.json.JSONArray(types))
             }
         }
+    }
+
+    /** Request both runtime permissions from the user gesture that starts CAM1. */
+    @PluginMethod
+    fun requestCam1Permissions(call: PluginCall) {
+        val missing = arrayOf("camera", "microphone").filterNot { alias ->
+            getPermissionState(alias) == com.getcapacitor.PermissionState.GRANTED
+        }
+        if (missing.isEmpty()) {
+            call.resolve(cam1PermissionResult())
+        } else {
+            DskNativeDiagnostics.append(context, "INFO", "Demande runtime CAM1 lancée aliases=${missing.joinToString()}")
+            requestPermissionForAliases(missing.toTypedArray(), call, "cam1PermissionCallback")
+        }
+    }
+
+    @PermissionCallback
+    private fun cam1PermissionCallback(call: PluginCall) {
+        val result = cam1PermissionResult()
+        DskNativeDiagnostics.append(
+            context, "INFO",
+            "Résultat runtime CAM1 caméra=${getPermissionState("camera")} microphone=${getPermissionState("microphone")}"
+        )
+        call.resolve(result)
+    }
+
+    private fun cam1PermissionResult(): JSObject = JSObject().apply {
+        put("cameraGranted", getPermissionState("camera") == com.getcapacitor.PermissionState.GRANTED)
+        put("microphoneGranted", getPermissionState("microphone") == com.getcapacitor.PermissionState.GRANTED)
     }
 
     @PluginMethod
@@ -453,20 +490,36 @@ class DskStreamingPlugin : Plugin() {
     fun startBackgroundService(call: PluginCall) {
         val title = call.getString("title") ?: DskStreamingService.DEFAULT_TITLE
         val text = call.getString("text") ?: DskStreamingService.DEFAULT_TEXT
+        val cameraActive = call.getBoolean("cameraActive") ?: false
+        val mediaPlaybackActive = call.getBoolean("mediaPlaybackActive") ?: false
+        val liveActive = call.getBoolean("liveActive") ?: false
+        val cameraGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val microphoneGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (cameraActive && !cameraGranted) {
+            DskNativeDiagnostics.append(context, "WARNING", "Service caméra refusé : permission CAMERA absente")
+            call.resolve(JSObject().put("started", false).put("cameraPermission", false).put("microphonePermission", microphoneGranted))
+            return
+        }
         val intent = Intent(context, DskStreamingService::class.java).apply {
             putExtra(DskStreamingService.EXTRA_TITLE, title)
             putExtra(DskStreamingService.EXTRA_TEXT, text)
+            putExtra(DskStreamingService.EXTRA_CAMERA_ACTIVE, cameraActive)
+            putExtra(DskStreamingService.EXTRA_MEDIA_PLAYBACK_ACTIVE, mediaPlaybackActive)
+            putExtra(DskStreamingService.EXTRA_LIVE_ACTIVE, liveActive)
         }
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (DskStreamingService.isRunning) {
+                context.startService(intent)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
-            call.resolve(JSObject().put("started", true))
+            call.resolve(JSObject().put("started", true).put("cameraPermission", cameraGranted).put("microphonePermission", microphoneGranted))
         } catch (error: Exception) {
-            call.reject("Impossible de démarrer le service LIVE en arrière-plan", error)
+            DskNativeDiagnostics.append(context, "ERROR", "Refus du démarrage/mise à jour du service LIVE", error)
+            call.reject("Impossible de démarrer le service de production Android", error)
         }
     }
 
