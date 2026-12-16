@@ -60,6 +60,12 @@ export interface VideoRecordingFinishResult {
 type StreamVolume = { value: number; max: number; muted?: boolean };
 
 export interface NativeRuntimeDiagnostics {
+  /** Runtime CAMERA permission at snapshot time. */
+  cameraPermission?: boolean;
+  /** Runtime RECORD_AUDIO permission at snapshot time. */
+  microphonePermission?: boolean;
+  /** Service visibility from ActivityManager plus its process-local running flag. */
+  streamingServiceRunning?: boolean;
   audioReadFailed?: boolean;
   audio?: {
     recordPermission: boolean;
@@ -105,6 +111,9 @@ export interface NativeRuntimeDiagnostics {
     pssKb: number;
     rssKb: number;
     description: string;
+    /** Bounded Android tombstone/ANR trace when the OS provides it. */
+    traceAvailable?: boolean;
+    stackTrace?: string;
   }>;
 }
 

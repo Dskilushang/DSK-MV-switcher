@@ -118,7 +118,14 @@ class DskStreamingPlugin : Plugin() {
             Debug.getMemoryInfo(processMemory)
 
             val runtime = Runtime.getRuntime()
+            val runningServices = try {
+                activityManager.getRunningServices(Int.MAX_VALUE)
+                    .any { it.service.className == DskStreamingService::class.java.name && it.pid == Process.myPid() }
+            } catch (_: Exception) { false }
             val response = JSObject()
+                .put("cameraPermission", ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                .put("microphonePermission", ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                .put("streamingServiceRunning", runningServices || DskStreamingService.isRunning)
                 .put("pid", Process.myPid())
                 .put("processName", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Application.getProcessName() else context.packageName)
                 .put("processObservedAt", DskNativeDiagnostics.observedAt)
@@ -149,6 +156,7 @@ class DskStreamingPlugin : Plugin() {
                 try {
                     val exits = activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 8)
                     exits.forEach { exit ->
+                        val exitTrace = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) readExitTrace(exit) else ""
                         val reasonLabel = when (exit.reason) {
                             ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
                             ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
@@ -180,6 +188,8 @@ class DskStreamingPlugin : Plugin() {
                                 .put("pssKb", exit.pss)
                                 .put("rssKb", exit.rss)
                                 .put("description", exit.description ?: "")
+                                .put("traceAvailable", exitTrace.isNotBlank())
+                                .put("stackTrace", exitTrace)
                         )
                     }
                 } catch (exitError: Exception) {
@@ -193,6 +203,27 @@ class DskStreamingPlugin : Plugin() {
         } catch (error: Exception) {
             DskNativeDiagnostics.append(context, "ERROR", "Lecture de la mémoire Android impossible", error)
             call.reject("Impossible de mesurer la mémoire du processus Android.", error)
+        }
+    }
+
+    /** Read Android's tombstone/ANR trace for one historical exit, bounded to 24 KiB. */
+    private fun readExitTrace(exit: ApplicationExitInfo): String {
+        return try {
+            exit.traceInputStream?.use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(2048)
+                var remaining = 24 * 1024
+                while (remaining > 0) {
+                    val count = input.read(buffer, 0, minOf(buffer.size, remaining))
+                    if (count <= 0) break
+                    output.write(buffer, 0, count)
+                    remaining -= count
+                }
+                String(output.toByteArray(), Charsets.UTF_8)
+            } ?: ""
+        } catch (error: Exception) {
+            DskNativeDiagnostics.append(context, "WARNING", "Lecture de la stack trace Android impossible", error)
+            ""
         }
     }
 
