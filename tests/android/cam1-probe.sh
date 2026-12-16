@@ -3,14 +3,8 @@
 # Reproduces the first CAM1 activation of a freshly installed APK in two
 # permission states and preserves the native exception or exit reason.
 set -euo pipefail
-[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-[[ ${ANDROID_SERIAL:-} == emulator-5554 ]]
-export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
-export ANDROID_SERIAL=emulator-5554
-out="$RUNNER_TEMP/cam1"
-mkdir -p "$out" "$ANDROID_AVD_HOME"
-app=com.dskmv.app
+out="${RUNNER_TEMP:-/tmp}/cam1"
+mkdir -p "$out"
 report_failure() {
   local detail=''
   if [[ -n ${stage_log:-} && -f $stage_log ]]; then
@@ -19,6 +13,14 @@ report_failure() {
   echo "::error title=Audit CAM1::cam1-probe.sh:$1 $detail"
 }
 trap 'report_failure "$LINENO"' ERR
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+[[ -n $ANDROID_HOME ]]
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+export ANDROID_SERIAL=emulator-5554
+mkdir -p "$out" "$ANDROID_AVD_HOME"
+app=com.dskmv.app
 
 emulator_cmd=(emulator -no-window -memory 2048 -cores 2)
 # shellcheck source=tests/android/boot-avd.sh
@@ -53,7 +55,7 @@ logcat_pid=$!
 stage_log="$out/install-A.txt"
 adb uninstall "$app" >/dev/null 2>&1 || true
 adb install "$RUNNER_TEMP/apk/app-debug.apk" | tee "$stage_log"
-sleep 120
+sleep 5
 stage_log="$out/probe-A.txt"
 node tests/android/cam1-probe.mjs A 2>&1 | tee "$stage_log"
 sleep 3
