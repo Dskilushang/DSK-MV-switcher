@@ -2,7 +2,9 @@ import { Capacitor } from '@capacitor/core';
 import { DskStreaming, type NativeRuntimeDiagnostics } from '@dsk-mv/native-streaming';
 
 declare const __DSK_BUILD_RUN__: string | null;
+declare const __DSK_BUILD_COMMIT__: string | null;
 export const BUILD_RUN = typeof __DSK_BUILD_RUN__ === 'string' ? __DSK_BUILD_RUN__ : null;
+export const BUILD_COMMIT = typeof __DSK_BUILD_COMMIT__ === 'string' ? __DSK_BUILD_COMMIT__ : null;
 
 export type DiagnosticLevel = 'debug' | 'info' | 'warning' | 'error' | 'fatal';
 
@@ -147,6 +149,7 @@ export function exportDiagnostics(nativeLog?: { nativeAndroidLog: string | null;
   return JSON.stringify({
     product: 'DSK-MV',
     buildRun: BUILD_RUN,
+    buildCommit: BUILD_COMMIT,
     exportedAt: new Date().toISOString(),
     sessionStartedAt,
     androidProcess: getAndroidProcessReport(),
@@ -211,7 +214,7 @@ export function installDiagnosticListeners(): () => void {
   window.addEventListener('offline', onOffline);
 
   recordDiagnostic('info', 'session', 'Session DSK-MV démarrée', {
-    buildRun: BUILD_RUN, sessionStartedAt, userAgent: navigator.userAgent, platform: navigator.platform,
+    buildRun: BUILD_RUN, buildCommit: BUILD_COMMIT, sessionStartedAt, userAgent: navigator.userAgent, platform: navigator.platform,
     viewport: { width: window.innerWidth, height: window.innerHeight, pixelRatio: window.devicePixelRatio },
     online: navigator.onLine, secureContext: window.isSecureContext,
     previousSessionEntries: entries.length

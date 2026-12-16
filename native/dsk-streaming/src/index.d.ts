@@ -57,7 +57,25 @@ export interface VideoRecordingFinishResult {
   bytes: number;
 }
 
+type StreamVolume = { value: number; max: number; muted?: boolean };
+
 export interface NativeRuntimeDiagnostics {
+  /** Runtime CAMERA permission at snapshot time. */
+  cameraPermission?: boolean;
+  /** Runtime RECORD_AUDIO permission at snapshot time. */
+  microphonePermission?: boolean;
+  /** Service visibility from ActivityManager plus its process-local running flag. */
+  streamingServiceRunning?: boolean;
+  audioReadFailed?: boolean;
+  audio?: {
+    recordPermission: boolean;
+    micMuted: boolean;
+    mode: number;
+    music: StreamVolume;
+    voiceCall: StreamVolume;
+    /** AudioDeviceInfo types only; no device names or inferred active route. */
+    availableOutputTypes?: number[];
+  };
   pid: number;
   processName: string;
   /** When the plugin first observed this host process (Unix milliseconds). */
@@ -93,6 +111,9 @@ export interface NativeRuntimeDiagnostics {
     pssKb: number;
     rssKb: number;
     description: string;
+    /** Bounded Android tombstone/ANR trace when the OS provides it. */
+    traceAvailable?: boolean;
+    stackTrace?: string;
   }>;
 }
 
@@ -107,7 +128,13 @@ export interface DskStreamingPlugin extends Plugin {
   finishVideoRecording(): Promise<VideoRecordingFinishResult>;
   /** Delete an unfinished pending recording after an error. */
   abortVideoRecording(): Promise<{ aborted: boolean }>;
-  startBackgroundService(options?: BackgroundStreamOptions): Promise<{ started: boolean }>;
+  /** Request/check Android runtime permissions in direct response to the CAM1 user action. */
+  requestCam1Permissions(): Promise<{ cameraGranted: boolean; microphoneGranted: boolean }>;
+  startBackgroundService(options?: BackgroundStreamOptions & {
+    cameraActive?: boolean;
+    mediaPlaybackActive?: boolean;
+    liveActive?: boolean;
+  }): Promise<{ started: boolean; cameraPermission?: boolean; microphonePermission?: boolean }>;
   stopBackgroundService(): Promise<{ stopped: boolean }>;
   getBackgroundServiceStatus(): Promise<{ running: boolean }>;
   probeH264SurfaceEncoder(options?: H264EncoderProbeOptions): Promise<H264EncoderProbeResult>;

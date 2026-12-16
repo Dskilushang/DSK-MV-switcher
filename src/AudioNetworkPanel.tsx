@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, Laptop } from 'lucide-react';
 import { AudioEngine } from './audio/AudioEngine';
 import {
   AudioLanTransport,
@@ -9,6 +10,8 @@ import {
 type Props = {
   engine: AudioEngine | null;
   enabled: boolean;
+  expanded: boolean;
+  onToggle: () => void;
 };
 
 const STREAM_LABELS = [
@@ -16,7 +19,7 @@ const STREAM_LABELS = [
   ...Array.from({ length: 8 }, (_, index) => [`iso-${index + 1}`, `ISO ${index + 1}`])
 ] as const;
 
-function AudioNetworkPanel({ engine, enabled }: Props) {
+function AudioNetworkPanel({ engine, enabled, expanded, onToggle }: Props) {
   const transportRef = useRef<AudioLanTransport | null>(null);
   const [host, setHost] = useState('');
   const [port, setPort] = useState('8765');
@@ -89,55 +92,67 @@ function AudioNetworkPanel({ engine, enabled }: Props) {
   const isConnected = activeCount > 0 || Object.keys(statuses).length > 0;
 
   return (
-    <details className="shrink-0 border-b border-slate-700 bg-slate-900/90 px-3 py-2"><summary className="cursor-pointer list-none text-[10px] font-bold text-sky-300">LIAISON PC / OBS · {activeCount}/9 flux</summary><div className="max-h-[32vh] space-y-2 overflow-y-auto overscroll-contain pt-3">
-      <div className="grid grid-cols-[1fr_1fr_90px_auto] gap-2">
-        <label className="min-w-0 space-y-1 text-[9px] text-slate-400">
-          <span>IP DU PC DSK AUDIO RECEIVER</span>
-          <input value={host} onChange={(event) => setHost(event.target.value)} disabled={isConnected || connecting} placeholder="192.168.1.100" className="h-9 w-full rounded border border-slate-600 bg-slate-950 px-2 text-xs text-white" />
-        </label>
-        <label className="space-y-1 text-[9px] text-slate-400">
-          <span>PORT</span>
-          <input value={port} onChange={(event) => setPort(event.target.value)} disabled={isConnected || connecting} inputMode="numeric" className="h-9 w-full rounded border border-slate-600 bg-slate-950 px-2 text-xs text-white" />
-        </label>
-        <label className="min-w-0 space-y-1 text-[9px] text-slate-400">
-          <span>CODE D’ASSOCIATION</span>
-          <input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} disabled={isConnected || connecting} placeholder="Code affiché sur le PC" className="h-9 w-full rounded border border-slate-600 bg-slate-950 px-2 text-xs text-white" />
-        </label>
+    <details className="mixer-setup" open={expanded}>
+      <summary onClick={event => { event.preventDefault(); onToggle(); }} data-connected={activeCount > 0} title="Liaison PC / OBS">
+        <Laptop /><span className="sr-only">LIAISON </span>PC / OBS <span className="stream-count">{activeCount}/9</span>
+      </summary>
+      <div className="mixer-config space-y-3">
+        <div className="tool-heading">
+          <h2>Liaison PC / OBS · {activeCount}/9 flux</h2>
+          <button className="inline-link" onClick={onToggle}><ChevronLeft />Tranches</button>
+        </div>
+        <div className="config-fields">
+          <label className="min-w-0 space-y-1 text-[9px] text-slate-400">
+            <span>IP DU PC DSK AUDIO RECEIVER</span>
+            <input value={host} onChange={(event) => setHost(event.target.value)} disabled={isConnected || connecting} placeholder="192.168.1.100" className="h-9 w-full rounded border border-slate-600 bg-slate-950 px-2 text-xs text-white" />
+          </label>
+          <label className="space-y-1 text-[9px] text-slate-400">
+            <span>PORT</span>
+            <input value={port} onChange={(event) => setPort(event.target.value)} disabled={isConnected || connecting} inputMode="numeric" className="h-9 w-full rounded border border-slate-600 bg-slate-950 px-2 text-xs text-white" />
+          </label>
+          <label className="min-w-0 space-y-1 text-[9px] text-slate-400">
+            <span>CODE D’ASSOCIATION</span>
+            <input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} disabled={isConnected || connecting} placeholder="Code affiché sur le PC" className="h-9 w-full rounded border border-slate-600 bg-slate-950 px-2 text-xs text-white" />
+          </label>
 
-        {isConnected ? (
-          <button onClick={disconnect} className="self-end rounded bg-red-800 px-3 py-2 text-[9px] font-bold text-white">ARRÊTER</button>
-        ) : (
-          <button onClick={() => void connect()} disabled={!enabled || connecting || !host.trim() || token.trim().length < 16} className="self-end rounded bg-sky-700 px-3 py-2 text-[9px] font-bold text-white disabled:opacity-40">{connecting ? 'LANCEMENT…' : 'CONNECTER'}</button>
-        )}
+          {isConnected ? (
+            <button onClick={disconnect} className="self-end rounded bg-red-800 px-3 py-2 text-[9px] font-bold text-white">ARRÊTER</button>
+          ) : (
+            <button onClick={() => void connect()} disabled={!enabled || connecting || !host.trim() || token.trim().length < 16} className="self-end rounded bg-sky-700 px-3 py-2 text-[9px] font-bold text-white disabled:opacity-40">{connecting ? 'LANCEMENT…' : 'CONNECTER'}</button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3 text-[9px] text-slate-400">
+          <span>ISO :</span>
+          <label className="flex items-center gap-1">
+            <input type="radio" checked={tapPoint === 'post-fader'} onChange={() => setTapPoint('post-fader')} disabled={isConnected} />
+            Post-fader
+          </label>
+          <label className="flex items-center gap-1">
+            <input type="radio" checked={tapPoint === 'pre-fader'} onChange={() => setTapPoint('pre-fader')} disabled={isConnected} />
+            Pré-fader
+          </label>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1 sm:grid-cols-5">
+          {STREAM_LABELS.map(([id, label]) => {
+            const status = statuses[id];
+            return (
+              <div key={id} className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1.5 text-[9px]">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${status === 'connected' ? 'bg-emerald-400' : status === 'error' ? 'bg-red-400' : 'bg-slate-600'}`} />
+                <span className="truncate text-slate-200">{label}</span>
+              </div>
+            );
+          })}
+        </div>
+
+        {messages.map((message, index) => <p key={index} role="status" className="text-[9px] text-amber-200">{message}</p>)}
+        <details>
+          <summary className="inline-link">Aide à la connexion</summary>
+          <p>Le PC doit exécuter DSK Audio Receiver. Récupérez son code d’association sur sa page locale. Chaque destination OBS reçoit un flux audio distinct.</p>
+        </details>
       </div>
-
-      <div className="flex items-center gap-3 text-[9px] text-slate-400">
-        <span>ISO :</span>
-        <label className="flex items-center gap-1">
-          <input type="radio" checked={tapPoint === 'post-fader'} onChange={() => setTapPoint('post-fader')} disabled={isConnected} />
-          Post-fader
-        </label>
-        <label className="flex items-center gap-1">
-          <input type="radio" checked={tapPoint === 'pre-fader'} onChange={() => setTapPoint('pre-fader')} disabled={isConnected} />
-          Pré-fader
-        </label>
-      </div>
-
-      <div className="grid grid-cols-3 gap-1 sm:grid-cols-5">
-        {STREAM_LABELS.map(([id, label]) => {
-          const status = statuses[id];
-          return (
-            <div key={id} className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1.5 text-[9px]">
-              <span className={`h-2 w-2 shrink-0 rounded-full ${status === 'connected' ? 'bg-emerald-400' : status === 'error' ? 'bg-red-400' : 'bg-slate-600'}`} />
-              <span className="truncate text-slate-200">{label}</span>
-            </div>
-          );
-        })}
-      </div>
-
-      {messages.map((message, index) => <p key={index} role="status" className="text-[9px] text-amber-200">{message}</p>)}
-      <details className="text-[9px] text-slate-500"><summary className="cursor-pointer">Aide à la connexion</summary><p className="pt-2">Le PC doit exécuter DSK Audio Receiver. Récupérez son code d’association sur sa page locale. Chaque destination OBS reçoit un flux audio distinct.</p></details>
-    </div></details>
+    </details>
   );
 }
 

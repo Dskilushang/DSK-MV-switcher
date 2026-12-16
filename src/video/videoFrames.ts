@@ -49,8 +49,14 @@ class FrameBuffer {
         this.surface = { context, pixels: context.createImageData(width, height) };
       }
       const { context, pixels } = this.surface;
-      const layout = await frame.copyTo(pixels.data, { format: 'RGBA' });
-      // Older WebViews may ignore the requested pixel format and return YUV.
+      // WebView 113 can ignore the conversion option yet return one apparently
+      // valid RGBA plane with incorrect pixels. Check WebIDL support on the
+      // first copy, before painting anything. Keep the reusable path elsewhere.
+      let formatRead = false;
+      const layout = await frame.copyTo(pixels.data, first ? {
+        get format() { formatRead = true; return 'RGBA' as const; }
+      } : { format: 'RGBA' });
+      if (first && !formatRead) return this.fallback(video, 'Option RGBA ignorée par copyTo');
       if (layout.length !== 1 || layout[0].stride !== width * 4 || layout[0].offset !== 0) {
         throw new Error('Conversion RGBA indisponible');
       }

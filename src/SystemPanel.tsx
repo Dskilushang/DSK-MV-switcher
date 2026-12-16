@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BUILD_RUN, clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
+import { BUILD_COMMIT, BUILD_RUN, clearDiagnostics, exportDiagnostics, getAndroidProcessReport, getDiagnosticEntries, recordDiagnostic, subscribeDiagnostics, type DiagnosticEntry } from './services/diagnostics';
 import { Capacitor } from '@capacitor/core';
 import { DskStreaming } from '@dsk-mv/native-streaming';
 
@@ -37,6 +37,7 @@ type SystemPanelProps = {
   cameraPort: string;
   obsStatus: ObsStatus;
   connectedCameras: number;
+  totalRemoteCameras: number;
   isRecording: boolean;
   isLive: boolean;
   onApplyProfile: (profile: Pick<SystemProfile, 'obsHost' | 'obsPort' | 'cameraHost' | 'cameraPort'>) => void;
@@ -99,7 +100,7 @@ function CheckRow({ item }: { item: CheckItem }) {
 export default function SystemPanel(props: SystemPanelProps) {
   const {
     open, onClose, obsHost, obsPort, cameraHost, cameraPort,
-    obsStatus, connectedCameras, isRecording, isLive, onApplyProfile
+    obsStatus, connectedCameras, totalRemoteCameras, isRecording, isLive, onApplyProfile
   } = props;
   const [profiles, setProfiles] = useState<SystemProfile[]>([]);
   const [profileName, setProfileName] = useState('');
@@ -111,6 +112,7 @@ export default function SystemPanel(props: SystemPanelProps) {
   const [orientation, setOrientation] = useState('Non détectée');
   const [diagnosticEntries, setDiagnosticEntries] = useState<DiagnosticEntry[]>([]);
   const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
+  const [isCopyingDiagnostics, setIsCopyingDiagnostics] = useState(false);
   const [diagnosticsExportMessage, setDiagnosticsExportMessage] = useState('');
   const [nativeLog, setNativeLog] = useState('');
   const showDiagnostics = open && activeTab === 'diagnostics';
@@ -134,6 +136,57 @@ export default function SystemPanel(props: SystemPanelProps) {
     });
     return () => { cancelled = true; };
   }, [showDiagnostics]);
+
+  const copyDiagnostics = async () => {
+    if (isCopyingDiagnostics) return;
+    setIsCopyingDiagnostics(true);
+    setDiagnosticsExportMessage('');
+    try {
+      let latestNativeLog = nativeLog;
+      if (Capacitor.getPlatform() === 'android') {
+        const result = await DskStreaming.getNativeCrashLog();
+        latestNativeLog = result.content;
+        setNativeLog(result.content);
+      }
+      const report = [
+        'DSK-MV — RAPPORT DE DIAGNOSTIC',
+        `Généré le : ${new Date().toISOString()}`,
+        `Build : ${BUILD_RUN || 'inconnu'} · Commit : ${BUILD_COMMIT || 'inconnu'}`,
+        '',
+        'ÉTAT ANDROID',
+        JSON.stringify(getAndroidProcessReport(), null, 2),
+        '',
+        'JOURNAL NATIF ANDROID',
+        latestNativeLog || '(aucun événement natif conservé)',
+        '',
+        'ÉVÉNEMENTS WEB / APPLICATION',
+        ...getDiagnosticEntries().map((entry) => [
+          `${entry.timestamp} [${entry.level.toUpperCase()}] ${entry.category} — ${entry.message}`,
+          entry.details ? `  Détails: ${JSON.stringify(entry.details)}` : ''
+        ].filter(Boolean).join('\n'))
+      ].join('\n');
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(report);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = report;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand('copy');
+        textarea.remove();
+        if (!copied) throw new Error('Le presse-papiers Android a refusé la copie.');
+      }
+      setDiagnosticsExportMessage('Rapport texte complet copié. Collez-le directement dans ChatGPT.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setDiagnosticsExportMessage('Échec de la copie : ' + message);
+    } finally {
+      setIsCopyingDiagnostics(false);
+    }
+  };
 
   const downloadDiagnostics = async () => {
     if (isExportingDiagnostics) return;
@@ -278,30 +331,19 @@ export default function SystemPanel(props: SystemPanelProps) {
   const process = showDiagnostics ? getAndroidProcessReport() : null;
 
   return (
-    <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/85 p-3">
-      <section className="flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-600 bg-slate-950 shadow-2xl">
-        <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-3">
-          <div>
-            <h2 className="text-sm font-black tracking-widest text-sky-300">DSK SYSTEM</h2>
-            <p className="text-[10px] text-slate-400">Paramètres · Profils · Périphériques · Stabilité</p>
-          </div>
-          <button onClick={onClose} className="min-h-10 min-w-10 rounded bg-slate-800 text-white">✕</button>
-        </header>
-
-        <nav className="grid grid-cols-4 gap-1 border-b border-slate-800 bg-slate-900 p-2">
-          {([
-            ['overview', 'ÉTAT SYSTÈME'],
-            ['profiles', 'PROFILS'],
-            ['devices', 'PÉRIPHÉRIQUES'],
-            ['diagnostics', 'JOURNAL LOGS']
-          ] as const).map(([tab, label]) => (
-            <button key={tab} onClick={() => setActiveTab(tab)} className={`rounded px-2 py-3 text-[10px] font-black ${activeTab === tab ? 'bg-sky-700 text-white' : 'bg-slate-800 text-slate-400'}`}>
-              {label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+    <section className="system-pane" aria-label="DSK System">
+      <nav aria-label="Outils du système" className="tool-tabs">
+        {([
+          ['overview', 'ÉTAT SYSTÈME'],
+          ['profiles', 'PROFILS'],
+          ['devices', 'PÉRIPHÉRIQUES'],
+          ['diagnostics', 'JOURNAL LOGS']
+        ] as const).map(([tab, label]) => (
+          <button key={tab} aria-pressed={activeTab === tab} onClick={() => setActiveTab(tab)}>{label}</button>
+        ))}
+        <button onClick={onClose} aria-label="Fermer le système">✕</button>
+      </nav>
+      <div className="tool-body" key={activeTab}>
           {activeTab === 'overview' && (
             <>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -315,7 +357,7 @@ export default function SystemPanel(props: SystemPanelProps) {
                 </div>
                 <div className="rounded border border-slate-800 bg-slate-900 p-3">
                   <p className="text-[9px] text-slate-500">CAMÉRAS DISTANTES</p>
-                  <p className="mt-1 text-xs font-black text-slate-100">{connectedCameras}/7</p>
+                  <p className="mt-1 text-xs font-black text-slate-100">{connectedCameras}/{totalRemoteCameras}</p>
                 </div>
                 <div className="rounded border border-slate-800 bg-slate-900 p-3">
                   <p className="text-[9px] text-slate-500">PRODUCTION</p>
@@ -361,9 +403,11 @@ export default function SystemPanel(props: SystemPanelProps) {
                 <div>
                   <h3 className="text-[10px] font-black tracking-widest text-amber-300">JOURNAL DE DIAGNOSTIC</h3>
                   {BUILD_RUN && <p className="mt-1 text-[9px] text-sky-300">BUILD · {BUILD_RUN}</p>}
+                  {BUILD_COMMIT && <p className="text-[9px] text-sky-300" title={BUILD_COMMIT}>COMMIT · {BUILD_COMMIT.slice(0, 12)}</p>}
                   <p className="mt-1 text-[9px] text-slate-400">{diagnosticEntries.length} événement(s) conservé(s) localement · erreurs et cycle de vie inclus</p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={() => void copyDiagnostics()} disabled={isCopyingDiagnostics} className="rounded bg-emerald-700 px-3 py-2 text-[9px] font-black text-white disabled:cursor-wait disabled:opacity-50">{isCopyingDiagnostics ? "COPIE…" : "COPIER LES LOGS"}</button>
                   <button onClick={() => void downloadDiagnostics()} disabled={isExportingDiagnostics} className="rounded bg-sky-700 px-3 py-2 text-[9px] font-black text-white disabled:cursor-wait disabled:opacity-50">{isExportingDiagnostics ? "EXPORT…" : "EXPORTER JSON"}</button>
                   <button onClick={() => {
                     clearDiagnostics();
@@ -432,8 +476,7 @@ export default function SystemPanel(props: SystemPanelProps) {
               </div>
             </>
           )}
-        </div>
-      </section>
-    </div>
+      </div>
+    </section>
   );
 }

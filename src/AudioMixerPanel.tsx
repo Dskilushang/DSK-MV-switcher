@@ -1,19 +1,24 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { AudioEngine, type AudioChannelSnapshot, type AudioInputDevice, type AudioMeterReading } from './audio/AudioEngine';
+import { ChevronLeft, ChevronRight, Headphones, Power, RefreshCw, Usb, X } from 'lucide-react';
 import AudioNetworkPanel from './AudioNetworkPanel';
+import './mixer.css';
 import { recordDiagnostic } from './services/diagnostics';
+import { mediaPlaybackState } from './audio/mediaFile';
 
-export type MediaAudioRoute = {
-  connect: (channelId: number, element: HTMLMediaElement) => void;
-  disconnect: (channelId: number) => void;
+export type AudioMixerHandle = {
+  connectCameraMic: (session: AbortSignal) => Promise<void>;
+  connectMedia: (channel: number, element: HTMLMediaElement, auto: boolean, signal: AbortSignal) => Promise<number | null>;
+  mediaPlaying: () => void;
+  disconnectMedia: () => void;
+  prepareRecording: () => Promise<{ stream: MediaStream; connectedInputs: number; signalDetected: boolean }>;
 };
 
 type AudioMixerPanelProps = {
+  onCameraAudioError: (message: string) => void;
   open: boolean;
+  recording: boolean;
   onClose: () => void;
-  onProgramStreamChange?: (stream: MediaStream | null) => void;
-  onConnectedInputsChange?: (count: number) => void;
-  onMediaAudioRouteReady?: (route: MediaAudioRoute | null) => void;
 };
 
 const CHANNEL_COUNT = 8;
@@ -27,36 +32,22 @@ function meterWidth(value: number): number {
   return Math.max(0, Math.min(100, ((value + 60) / 60) * 100));
 }
 
-function Meter({ reading }: { reading: AudioMeterReading }) {
-  return (
-    <div className="space-y-1">
-      <div className="h-1.5 overflow-hidden rounded bg-slate-950 border border-slate-700">
-        <div
-          className="h-full bg-emerald-500 transition-[width] duration-100"
-          style={{ width: `${meterWidth(reading.rmsDb)}%` }}
-        />
-      </div>
-      <div className="flex justify-between text-[8px] tabular-nums text-slate-400">
-        <span>{formatDb(reading.rmsDb)}</span>
-        <span>PK {formatDb(reading.peakDb)}</span>
-      </div>
-    </div>
-  );
-}
-
-const VerticalMeter = memo(function VerticalMeter({ reading }: { reading: AudioMeterReading }) {
+const VerticalMeter = memo(function VerticalMeter({ reading, label = 'Niveau audio' }: {
+  reading: AudioMeterReading;
+  label?: string;
+}) {
   return (
     <div
-      className="flex min-h-0 w-3 flex-col items-center justify-end overflow-hidden rounded border border-slate-700 bg-slate-950"
+      className="level-meter"
       role="meter"
-      aria-label={`Niveau audio : RMS ${formatDb(reading.rmsDb)}, peak ${formatDb(reading.peakDb)}`}
+      aria-label={`${label} : RMS ${formatDb(reading.rmsDb)}, peak ${formatDb(reading.peakDb)}`}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={meterWidth(reading.rmsDb)}
       title={`RMS ${formatDb(reading.rmsDb)} · Peak ${formatDb(reading.peakDb)}`}
     >
       <div
-        className="mt-auto w-full bg-emerald-500 transition-[height] duration-100"
+        className="meter-fill" data-peak={reading.peakDb >= 0 ? 'clip' : reading.peakDb >= -6 ? 'high' : undefined}
         style={{ height: `${meterWidth(reading.rmsDb)}%` }}
       />
     </div>
@@ -143,7 +134,7 @@ function RotaryKnob({
 // relire les analyseurs. Le rafraîchissement des niveaux ne les redessine pas.
 const ChannelKnobs = memo(function ChannelKnobs({ channelId, engine }: { channelId: number; engine: AudioEngine | null }) {
   return (
-    <div className="grid min-h-[66px] grid-cols-2 items-center gap-0.5 rounded-lg border border-slate-700/80 bg-slate-950/70 px-1 py-1">
+    <div className="channel-knobs">
       <RotaryKnob
         label="GAIN" min={0} max={2} step={0.01}
         defaultValue={1} disabled={!engine} colorClass="text-rose-400"
@@ -169,7 +160,7 @@ function MasterFader({ disabled, initialGain, onChange }: {
 }) {
   const [masterGain, setMasterGain] = useState(initialGain);
   return (
-    <label className="flex h-full flex-col items-center justify-center gap-2 text-[9px] font-bold text-slate-300">
+    <label className="master-fader">
       <span className="text-amber-300">{Math.round(masterGain * 100)}%</span>
       <input
         aria-label="Fader vertical PGM master"
@@ -196,7 +187,7 @@ function MasterFader({ disabled, initialGain, onChange }: {
           onChange(value);
           setMasterGain(value);
         }}
-        className="h-36 w-8 touch-none accent-amber-400"
+        className="touch-none accent-amber-400"
         style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
       />
       <span>MASTER</span>
@@ -204,10 +195,12 @@ function MasterFader({ disabled, initialGain, onChange }: {
   );
 }
 
-export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, onConnectedInputsChange, onMediaAudioRouteReady }: AudioMixerPanelProps) {
+export default forwardRef<AudioMixerHandle, AudioMixerPanelProps>(function AudioMixerPanel({
+  open, recording, onClose, onCameraAudioError
+}, ref) {
   const engineRef = useRef<AudioEngine | null>(null);
   const streamsRef = useRef<Map<number, MediaStream>>(new Map());
-  const mediaChannelsRef = useRef<Set<number>>(new Set());
+  const mediaRouteRef = useRef<{ channel: number; element: HTMLMediaElement } | null>(null);
   const [engineReady, setEngineReady] = useState(false);
   const [devices, setDevices] = useState<AudioInputDevice[]>([]);
   const [selectedDevices, setSelectedDevices] = useState<Record<number, string>>({});
@@ -223,42 +216,50 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   const [monitorEnabled, setMonitorEnabled] = useState(false);
   const [monitorLevel, setMonitorLevel] = useState(0.18);
   const [busyChannel, setBusyChannel] = useState<number | null>(null);
-  const captureOperationRef = useRef(false);
-  const engineActivationRef = useRef(false);
+  const captureOperationRef = useRef<Promise<void> | null>(null);
+  const engineActivationRef = useRef<Promise<AudioEngine> | null>(null);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('Moteur audio arrêté');
   const lastMeterDiagnosticAtRef = useRef(0);
-  const lastConnectedCountRef = useRef(0);
 
-  const refreshMeters = useCallback(() => {
+  const refreshMeters = useCallback((updateUI = true) => {
     const engine = engineRef.current;
     if (!engine) return;
     try {
       const snapshots = engine.getAllChannelSnapshots();
       const connectedCount = snapshots.reduce((count, channel) => count + Number(channel.connected), 0);
       const masterMeters = engine.getMasterStereoMeters();
-      setChannels(snapshots);
-      setMasterStereoMeters(masterMeters);
-      if (lastConnectedCountRef.current !== connectedCount) {
-        lastConnectedCountRef.current = connectedCount;
-        onConnectedInputsChange?.(connectedCount);
+      if (updateUI) {
+        setChannels(snapshots);
+        setMasterStereoMeters(masterMeters);
       }
 
       // Capture un instantané de bout en bout toutes les 5 s, sans journaliser
       // chaque rafraîchissement UI (120 ms).
-      if (connectedCount > 0 && Date.now() - lastMeterDiagnosticAtRef.current > 5000) {
+      if ((connectedCount > 0 || recording) && (!updateUI || Date.now() - lastMeterDiagnosticAtRef.current >= 5000)) {
         lastMeterDiagnosticAtRef.current = Date.now();
         const toDb = (value: number) => Number.isFinite(value) ? Number(value.toFixed(1)) : -120;
         const active = snapshots.filter((channel) => channel.connected);
         const inputSignal = active.some((channel) => channel.inputMeter.rmsDb > -60);
         const postFaderSignal = active.some((channel) => channel.meter.rmsDb > -60);
         const masterSignal = masterMeters.left.rmsDb > -60 || masterMeters.right.rmsDb > -60;
+        const output = engine.getOutputSnapshot();
+        const route = mediaRouteRef.current;
+        const media = route && { channel: route.channel, ...mediaPlaybackState(route.element) };
         const warnings: string[] = [];
+        if (media && !media.paused && !media.seeking && !media.ended && media.currentTime > 0
+          && active.find(c => c.id === media.channel)?.inputMeter.peakDb === -Infinity) {
+          warnings.push(`MEDIA · CH ${media.channel} : aucun PCM pré-fader dans cet échantillon`);
+        }
+        if (masterSignal && output.enabled && output.gain > 0 && Math.max(output.left.peakDb, output.right.peakDb) === -Infinity) {
+          warnings.push('Master actif mais silence à l’entrée de la sortie Web Audio');
+        }
+        if (active.some(channel => channel.inputMeter.peakDb >= 0)) warnings.push('Crête en entrée : vérifiez le gain à la source');
         if (!inputSignal) warnings.push('Aucun signal détecté aux entrées pré-fader');
         if (inputSignal && !postFaderSignal) warnings.push('Signal présent avant fader mais absent après fader');
         if (postFaderSignal && !masterSignal) warnings.push('Signal présent sur les canaux mais absent au Master PGM');
         recordDiagnostic(warnings.length ? 'warning' : 'info', 'audio-meter', 'Échantillon diagnostic de la chaîne audio', {
-          contextState: engine.state,
+          recording, contextState: engine.state,
           sampleRate: engine.sampleRate,
           connectedCount,
           masterGain: masterGainRef.current,
@@ -266,6 +267,12 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
             left: { rmsDb: toDb(masterMeters.left.rmsDb), peakDb: toDb(masterMeters.left.peakDb) },
             right: { rmsDb: toDb(masterMeters.right.rmsDb), peakDb: toDb(masterMeters.right.peakDb) }
           },
+          output: {
+            ...output,
+            left: { rmsDb: toDb(output.left.rmsDb), peakDb: toDb(output.left.peakDb) },
+            right: { rmsDb: toDb(output.right.rmsDb), peakDb: toDb(output.right.peakDb) }
+          },
+          media,
           channels: active.map((channel) => ({
             id: channel.id,
             name: channel.name,
@@ -282,35 +289,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
       recordDiagnostic('error', 'audio-meter', 'Échec de lecture des niveaux audio', cause);
       setError(cause instanceof Error ? cause.message : 'Lecture des niveaux audio impossible.');
     }
-  }, [onConnectedInputsChange]);
-
-  useEffect(() => {
-    if (!engineReady || !engineRef.current) {
-      onMediaAudioRouteReady?.(null);
-      return;
-    }
-    const engine = engineRef.current;
-    const route: MediaAudioRoute = {
-      connect: (channelId, element) => {
-        if (streamsRef.current.has(channelId) && !mediaChannelsRef.current.has(channelId)) {
-          throw new Error(`CH ${channelId} est déjà occupé par une entrée audio. Choisissez une tranche libre.`);
-        }
-        engine.connectMediaElement(channelId, element);
-        mediaChannelsRef.current.add(channelId);
-        engine.setChannelName(channelId, 'MEDIA');
-        refreshMeters();
-      },
-      disconnect: (channelId) => {
-        if (!mediaChannelsRef.current.has(channelId)) return;
-        engine.disconnectInput(channelId);
-        mediaChannelsRef.current.delete(channelId);
-        engine.setChannelName(channelId, `CH ${channelId}`);
-        refreshMeters();
-      }
-    };
-    onMediaAudioRouteReady?.(route);
-    return () => onMediaAudioRouteReady?.(null);
-  }, [engineReady, onMediaAudioRouteReady, refreshMeters]);
+  }, [recording]);
 
   useEffect(() => {
     recordDiagnostic('info', 'audio-mixer', open ? 'Mixeur audio ouvert' : 'Mixeur audio fermé', {
@@ -320,14 +299,15 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   }, [open, engineReady]);
 
   useEffect(() => {
-    // The mixer component stays mounted while its modal is hidden. Stop the
-    // high-frequency meter loop when closed so it cannot consume CPU in the
-    // background while cameras, media or recording are active.
-    if (!engineReady || !open) return;
-    const timer = window.setInterval(refreshMeters, 120);
-    refreshMeters();
+    if (!engineReady) return;
+    // Keep one sparse measurement outside AUDIO, including the first seconds
+    // of MEDIA without REC. No UI repaint or high-frequency background loop.
+    const timer = window.setInterval(() => {
+      if (open || recording || (!document.hidden && engineRef.current?.getConnectedChannelCount())) refreshMeters(open);
+    }, open ? 120 : 5000);
+    if (open || recording) refreshMeters(open);
     return () => window.clearInterval(timer);
-  }, [engineReady, open, refreshMeters]);
+  }, [engineReady, open, recording, refreshMeters]);
 
   useEffect(() => {
     return () => {
@@ -337,162 +317,223 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
       streamsRef.current.clear();
       const engine = engineRef.current;
       engineRef.current = null;
-      onProgramStreamChange?.(null);
-      onConnectedInputsChange?.(0);
       if (engine) void engine.dispose();
     };
   }, []);
 
-  const refreshInputDevices = async () => {
-    const engine = engineRef.current;
-    if (!engine || captureOperationRef.current) return;
-    captureOperationRef.current = true;
-    setError('');
-    let permissionError: unknown = null;
-    try {
-      const permissionStream = await engine.requestInputStream();
-      permissionStream.getTracks().forEach((track) => track.stop());
-    } catch (cause) {
-      permissionError = cause;
-    }
-
-    try {
-      const inputDevices = await engine.listInputDevices();
-      setDevices(inputDevices);
-      setStatus(`Moteur actif · ${inputDevices.length} entrée(s)`);
-      if (permissionError) {
-        setError(permissionError instanceof Error ? permissionError.message : 'Autorisation du microphone non accordée.');
+  // One permission dialog at a time. A new CAM 1 session may need to wait
+  // for a late Android response belonging to a session that has been stopped.
+  const runCapture = async (operation: () => Promise<void>, session?: AbortSignal) => {
+    while (captureOperationRef.current) {
+      if (!session) {
+        setError('Une opération de capture audio est déjà en cours. Attendez sa fin.');
+        return;
       }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Impossible de récupérer les entrées audio.');
+      await captureOperationRef.current;
+    }
+    if (session?.aborted) return;
+    const task = operation();
+    captureOperationRef.current = task;
+    try {
+      await task;
     } finally {
-      captureOperationRef.current = false;
+      captureOperationRef.current = null;
     }
   };
 
-  const activateEngine = async () => {
-    if (engineRef.current || engineActivationRef.current) return;
-    engineActivationRef.current = true;
-    setError('');
+  const listDevices = async (engine: AudioEngine) => {
+    try {
+      const inputs = await engine.listInputDevices();
+      if (engineRef.current === engine) setDevices(inputs.filter(device => device.deviceId));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Impossible de récupérer les entrées audio.');
+    }
+  };
+
+  // Opening the graph does not probe the microphone. The first source, REC
+  // and manual activation all share the same context and PGM destination.
+  const startEngine = async () => {
     setStatus('Initialisation du moteur audio…');
     let engine: AudioEngine | null = null;
     try {
-      engine = new AudioEngine({ channelCount: CHANNEL_COUNT });
+      engine = new AudioEngine({ channelCount: CHANNEL_COUNT, onMonitorChange: setMonitorEnabled });
       engineRef.current = engine;
       await engine.resume();
-      if (engineRef.current !== engine) return;
-      onProgramStreamChange?.(engine.getProgramStream());
+      if (engineRef.current !== engine) throw new Error('Moteur audio arrêté.');
       setChannels(engine.getAllChannelSnapshots());
       setEngineReady(true);
-      setMonitorEnabled(false);
+      setStatus('Moteur actif');
       recordDiagnostic('info', 'audio', 'Moteur audio activé dans le mixeur', { state: engine.state, sampleRate: engine.sampleRate, channels: engine.channelCount });
-      await refreshInputDevices();
+      return engine;
     } catch (cause) {
-      if (engineRef.current !== engine) return;
+      if (engineRef.current === engine) engineRef.current = null;
       if (engine) await engine.dispose();
-      engineRef.current = null;
-      onProgramStreamChange?.(null);
-      setEngineReady(false);
       setStatus('Moteur audio indisponible');
-      recordDiagnostic('fatal', 'audio', 'Impossible de démarrer le moteur audio', cause);
-      setError(cause instanceof Error ? cause.message : 'Impossible de démarrer le moteur audio.');
-    } finally {
-      engineActivationRef.current = false;
+      recordDiagnostic('error', 'audio', 'Impossible de démarrer le moteur audio', cause);
+      throw cause;
     }
   };
 
+  const ensureEngine = async (): Promise<AudioEngine> => {
+    if (engineActivationRef.current) return engineActivationRef.current;
+    const engine = engineRef.current;
+    if (engine) {
+      if (engine.state !== 'running') await engine.resume();
+      return engine;
+    }
+    engineActivationRef.current = startEngine();
+    try {
+      return await engineActivationRef.current;
+    } finally {
+      engineActivationRef.current = null;
+    }
+  };
+
+  const refreshInputDevices = () => runCapture(async () => {
+    setError('');
+    try {
+      const engine = await ensureEngine();
+      // Only an explicit refresh without an active input needs a permission probe.
+      if (!streamsRef.current.size) {
+        const probe = await engine.requestInputStream();
+        probe.getTracks().forEach((track) => track.stop());
+      }
+      await listDevices(engine);
+      setStatus('Moteur actif');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Autorisation du microphone non accordée.');
+    }
+  });
+
   // A device can disappear while the panel is hidden. Only detach routes that
   // still belong to this capture, including every channel of a shared USB input.
-  const trackInput = (stream: MediaStream, channelIds: number[]) => {
+  const trackInput = (stream: MediaStream, channelIds: number[], camera?: AbortSignal) => {
     for (const id of channelIds) streamsRef.current.set(id, stream);
-    const onEnded = () => {
+    const release = () => {
       const engine = engineRef.current;
       if (!engine) return;
       const lost = channelIds.filter((id) => streamsRef.current.get(id) === stream);
       if (!lost.length) return;
       for (const id of lost) {
         engine.disconnectInput(id);
+        engine.setChannelName(id, `CH ${id}`);
         streamsRef.current.delete(id);
       }
       stream.getTracks().forEach((track) => track.stop());
       setMultiChannelGroup((group) => group?.stream === stream ? null : group);
-      setStatus(`Entrée interrompue · CH ${lost.join(', ')}`);
-      setError('Périphérique audio déconnecté. Vérifiez la source puis reconnectez-la.');
+      if (camera?.aborted) {
+        setStatus('Micro CAM 1 déconnecté');
+      } else {
+        setStatus(`Entrée interrompue · CH ${lost.join(', ')}`);
+        setError('Périphérique audio déconnecté. Vérifiez la source puis reconnectez-la.');
+        if (camera) onCameraAudioError('Micro CAM 1 interrompu. Reconnectez CH 1 dans AUDIO.');
+      }
       refreshMeters();
     };
-    stream.getAudioTracks().forEach((track) => track.addEventListener('ended', onEnded, { once: true }));
+    stream.getAudioTracks().forEach((track) => track.addEventListener('ended', release, { once: true }));
+    // A manual replacement is never owned by the camera session (identity check above).
+    camera?.addEventListener('abort', release, { once: true });
   };
 
-  const connectChannel = async (channelId: number) => {
-    if (captureOperationRef.current) {
-      setError('Une opération de capture audio est déjà en cours. Attendez sa fin avant de changer de source.');
-      return;
-    }
-    captureOperationRef.current = true;
+  const connectChannel = (channelId: number, camera?: AbortSignal) => runCapture(async () => {
     let pendingStream: MediaStream | null = null;
-    const engine = engineRef.current;
-    const deviceId = selectedDevices[channelId];
-    if (!engine) {
-      captureOperationRef.current = false;
-      setError('Démarrez d’abord le moteur audio.');
-      return;
-    }
-    if (mediaChannelsRef.current.has(channelId)) {
-      captureOperationRef.current = false;
-      setError(`CH ${channelId} est réservé à MEDIA. Déconnectez MEDIA avant d’utiliser cette tranche.`);
-      return;
-    }
-    if (!deviceId) {
-      captureOperationRef.current = false;
-      setError(`Sélectionnez une entrée audio pour CH ${channelId}.`);
-      return;
-    }
-
     setBusyChannel(channelId);
     setError('');
     try {
-      pendingStream = await engine.requestInputStream(deviceId);
-      if (engineRef.current !== engine) throw new Error('Le moteur audio a changé pendant la capture.');
-      if (mediaChannelsRef.current.has(channelId)) throw new Error(`CH ${channelId} est désormais utilisé par MEDIA.`);
+      const engine = await ensureEngine();
+      if (camera?.aborted) return;
+      if (streamsRef.current.has(channelId)) {
+        // An already patched input (including USB) stays under manual control.
+        setStatus(`CH ${channelId} · entrée existante conservée`);
+        recordDiagnostic('info', 'audio-input', 'Affectation existante conservée', { channelId });
+        return;
+      }
+      if (mediaRouteRef.current?.channel === channelId) throw new Error(`CH ${channelId} est déjà occupé par MEDIA.`);
+      const deviceId = camera ? undefined : selectedDevices[channelId];
+      if (!camera && !deviceId) throw new Error(`Sélectionnez une entrée audio pour CH ${channelId}.`);
+      pendingStream = await engine.requestInputStream(deviceId, camera ? 1 : 2);
+      if (camera?.aborted || engineRef.current !== engine) return;
+      if (mediaRouteRef.current?.channel === channelId) throw new Error(`CH ${channelId} est désormais utilisé par MEDIA.`);
       if (!pendingStream.active) throw new Error('Le périphérique audio a été déconnecté.');
-      const previous = streamsRef.current.get(channelId);
       engine.connectInput(channelId, pendingStream);
-      trackInput(pendingStream, [channelId]);
+      if (camera) {
+        const selected = pendingStream.getAudioTracks()[0].getSettings().deviceId || 'default';
+        setSelectedDevices(current => ({ ...current, [channelId]: selected }));
+        engine.setChannelName(channelId, 'CAM 1 · Micro');
+      }
+      if (camera || !devices.length) void listDevices(engine);
+      trackInput(pendingStream, [channelId], camera);
       pendingStream = null;
-      previous?.getTracks().forEach((track) => track.stop());
+      if (channelId === 1) onCameraAudioError('');
       refreshMeters();
       setStatus(`CH ${channelId} connecté`);
     } catch (cause) {
-      pendingStream?.getTracks().forEach((track) => track.stop());
-      setError(cause instanceof Error ? cause.message : `Connexion de CH ${channelId} impossible.`);
-      recordDiagnostic('error', 'audio-input', 'Connexion de source audio échouée', { channelId, error: String(cause) });
+      if (camera?.aborted) return;
+      const message = cause instanceof Error && cause.name === 'NotAllowedError'
+        ? `Micro refusé. Autorisez le microphone dans Android puis reconnectez CH ${channelId} dans AUDIO.`
+        : cause instanceof Error ? cause.message : `Connexion de CH ${channelId} impossible.`;
+      setError(message);
+      if (camera) onCameraAudioError(`CAM 1 · vidéo seule. ${message}`);
+      recordDiagnostic('error', 'audio-input', 'Connexion de source audio échouée', { channelId, camera: !!camera, error: String(cause) });
     } finally {
-      captureOperationRef.current = false;
+      pendingStream?.getTracks().forEach((track) => track.stop());
       setBusyChannel(null);
     }
-  };
+  }, camera);
 
-  const connectMultichannelDevice = async () => {
-    if (captureOperationRef.current) {
-      setError('Une opération de capture audio est déjà en cours. Attendez sa fin.');
-      return;
+  useImperativeHandle(ref, () => ({
+    connectCameraMic: (session) => connectChannel(1, session),
+    async connectMedia(channel, element, auto, signal) {
+      const engine = await ensureEngine();
+      if (signal.aborted || engine !== engineRef.current) return null;
+      const previous = mediaRouteRef.current?.channel ?? null;
+      if (streamsRef.current.has(channel)) {
+        if (!auto) throw new Error(`CH ${channel} est déjà occupé. Choisissez une tranche libre.`);
+        // Never evict a microphone/USB input. Prefer the highest free strip.
+        channel = CHANNEL_COUNT;
+        while (channel && streamsRef.current.has(channel)) channel--;
+        if (!channel) throw new Error('Aucune tranche libre. Libérez une entrée dans AUDIO.');
+      }
+      engine.connectMediaElement(channel, element);
+      if (previous !== null && previous !== channel) engine.setChannelName(previous, `CH ${previous}`);
+      mediaRouteRef.current = { channel, element };
+      engine.setChannelName(channel, 'MEDIA');
+      refreshMeters();
+      return channel;
+    },
+    mediaPlaying() {
+      const route = mediaRouteRef.current;
+      if (route && !captureOperationRef.current) engineRef.current?.monitorMediaPlayback(route.element);
+    },
+    disconnectMedia() {
+      const engine = engineRef.current;
+      const channel = mediaRouteRef.current?.channel ?? null;
+      if (!engine || channel === null) return;
+      engine.disconnectInput(channel);
+      engine.setChannelName(channel, `CH ${channel}`);
+      mediaRouteRef.current = null;
+      refreshMeters();
+    },
+    async prepareRecording() {
+      const engine = await ensureEngine();
+      const { left, right } = engine.getMasterStereoMeters();
+      return {
+        stream: engine.getProgramStream(), connectedInputs: engine.getConnectedChannelCount(),
+        signalDetected: Math.max(left.rmsDb, right.rmsDb) > -60
+      };
     }
-    captureOperationRef.current = true;
+  }));
+
+  const connectMultichannelDevice = () => runCapture(async () => {
     const engine = engineRef.current;
-    if (!engine) {
-      captureOperationRef.current = false;
-      setError('Démarrez d’abord le moteur audio.');
-      return;
-    }
+    if (!engine) return;
     if (!multiChannelDevice) {
-      captureOperationRef.current = false;
       setError('Sélectionnez une interface USB multicanale.');
       return;
     }
 
     const channelIds = Array.from({ length: multiChannelCount }, (_, index) => multiChannelStart + index);
-    if (channelIds.some((channelId) => streamsRef.current.has(channelId) || mediaChannelsRef.current.has(channelId))) {
-      captureOperationRef.current = false;
+    if (channelIds.some((channelId) => streamsRef.current.has(channelId) || mediaRouteRef.current?.channel === channelId)) {
       setError('Une ou plusieurs tranches choisies sont déjà occupées. Libérez-les avant le raccordement USB.');
       return;
     }
@@ -501,9 +542,10 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     setError('');
     let stream: MediaStream | null = null;
     try {
+      if (engine.state !== 'running') await engine.resume();
       stream = await engine.requestInputStream(multiChannelDevice, multiChannelCount);
       if (engineRef.current !== engine || !stream.active) throw new Error('Capture USB interrompue.');
-      if (channelIds.some((id) => mediaChannelsRef.current.has(id))) throw new Error('Une tranche est désormais utilisée par MEDIA.');
+      if (channelIds.some((id) => mediaRouteRef.current?.channel === id)) throw new Error('Une tranche est désormais utilisée par MEDIA.');
       const actualCount = engine.connectMultichannelInput(multiChannelStart, stream, multiChannelCount);
       const connectedIds = channelIds.slice(0, actualCount);
       trackInput(stream, connectedIds);
@@ -520,10 +562,9 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
       stream?.getTracks().forEach((track) => track.stop());
       setError(cause instanceof Error ? cause.message : 'Connexion USB multicanale impossible.');
     } finally {
-      captureOperationRef.current = false;
       setBusyChannel(null);
     }
-  };
+  });
 
   const disconnectMultichannelDevice = () => {
     const engine = engineRef.current;
@@ -541,7 +582,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
   const disconnectChannel = (channelId: number) => {
     const engine = engineRef.current;
     if (!engine) return;
-    if (mediaChannelsRef.current.has(channelId)) {
+    if (mediaRouteRef.current?.channel === channelId) {
       setError('Cette tranche est utilisée par MEDIA. Déconnectez-la depuis le panneau MEDIA.');
       return;
     }
@@ -551,6 +592,7 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     }
     try {
       engine.disconnectInput(channelId);
+      engine.setChannelName(channelId, `CH ${channelId}`);
       streamsRef.current.get(channelId)?.getTracks().forEach((track) => track.stop());
       streamsRef.current.delete(channelId);
       refreshMeters();
@@ -576,13 +618,16 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     const engine = engineRef.current;
     if (!engine) return;
     try {
-      if (!monitorEnabled) await engine.resume();
+      if (!monitorEnabled) {
+        await engine.resume();
+        if (captureOperationRef.current || document.hidden) throw new Error('Écoute indisponible pendant la connexion ou en arrière-plan.');
+      }
       engine.setMonitorEnabled(!monitorEnabled);
-      setMonitorEnabled(!monitorEnabled);
+      setError('');
       recordDiagnostic('info', 'audio-monitor', 'Commande de monitoring locale', { enabled: !monitorEnabled, level: monitorLevel });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Sortie de monitoring indisponible.');
-      recordDiagnostic('error', 'audio-monitor', 'Échec activation monitoring local', cause);
+      recordDiagnostic('warning', 'audio-monitor', 'Écoute locale non activée', cause);
     }
   };
 
@@ -592,219 +637,214 @@ export default function AudioMixerPanel({ open, onClose, onProgramStreamChange, 
     setMonitorLevel(safeLevel);
   };
 
+  // La navigation n’interrompt ni les entrées ni les départs PC / OBS. Seule
+  // la rangée de tranches défile ; le Master et l’écoute restent accessibles.
+  const stripsRef = useRef<HTMLDivElement>(null);
+  const [setup, setSetup] = useState<'usb' | 'pc' | null>(null);
+  const togglePc = useCallback(() => setSetup(tab => tab === 'pc' ? null : 'pc'), []);
+  const moveBank = (direction: number) => {
+    const strips = stripsRef.current;
+    if (strips) strips.scrollBy({ left: direction * strips.clientWidth });
+  };
+
   return (
-    <div className={open ? 'fixed inset-0 z-[120] flex items-center justify-center bg-black p-2' : 'hidden'}>
-      <section className="flex h-full max-h-full w-full max-w-[1500px] flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <header className="flex shrink-0 items-center justify-between border-b border-slate-700 bg-slate-950 px-3 py-2">
-          <div>
-            <h2 className="text-sm font-black tracking-wider text-amber-400">MIXEUR AUDIO</h2>
-            <p className="text-[10px] text-slate-400">{status}</p>
+    <section className="mixer-space" aria-label="Mixeur audio" hidden={!open}>
+      {error && (
+        <div role="alert" className="mixer-error">
+          <span>{error}</span>
+          <button aria-label="Masquer le message" onClick={() => setError('')}><X /></button>
+        </div>
+      )}
+      <div className="mixer-panel">
+        <header className="mixer-bar">
+          <div className="engine-status">
+            <h2>Mixeur audio</h2>
+            <p title={status}>{status}</p>
           </div>
-          <div className="flex items-center gap-2">
-            {!engineReady ? (
-              <button onClick={() => void activateEngine()} className="rounded bg-emerald-700 px-2 py-1.5 text-[9px] font-bold text-white">
-                ACTIVER LE MOTEUR
-              </button>
-            ) : (
-              <button onClick={() => void refreshInputDevices()} className="rounded bg-slate-700 px-2 py-1.5 text-[9px] font-bold text-white">
-                ACTUALISER ENTRÉES
-              </button>
-            )}
-            <button onClick={onClose} className="min-h-8 min-w-8 rounded bg-slate-800 px-2 text-base text-white" aria-label="Fermer le mixeur">×</button>
-          </div>
-        </header>
-
-        {error && <div role="alert" className="border-b border-red-900 bg-red-950/70 px-3 py-2 text-[10px] text-red-200">{error}</div>}
-
-        {engineReady && (
-          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-700 bg-slate-900 px-3 py-2">
-            <button
-              onClick={() => void toggleLocalMonitor()}
-              className={`rounded px-3 py-2 text-[10px] font-black text-white ${monitorEnabled ? 'bg-emerald-700' : 'bg-slate-700'}`}
-            >
-              ÉCOUTE LOCALE · {monitorEnabled ? 'ON' : 'OFF'}
-            </button>
-            <label className="flex min-w-[130px] flex-1 items-center gap-2 text-[9px] text-slate-300">
-              <span>NIVEAU</span>
-              <input aria-label="Niveau de monitoring local" type="range" min="0" max="0.5" step="0.01" value={monitorLevel} onChange={(event) => updateMonitorLevel(Number(event.target.value))} className="min-w-0 flex-1" />
-              <span className="w-8 text-right tabular-nums">{Math.round(monitorLevel * 100)}%</span>
-            </label>
-            <span className="w-full text-[9px] text-amber-300">Casque recommandé. Le haut-parleur du téléphone peut créer un Larsen avec les microphones.</span>
-          </div>
-        )}
-
-        <AudioNetworkPanel engine={engineRef.current} enabled={engineReady} />
-
-        <details className="shrink-0 border-b border-slate-700 bg-slate-800/70 px-3 py-2"><summary className="cursor-pointer list-none text-[10px] font-bold text-slate-200">ENTRÉE USB {multiChannelGroup ? "· CONNECTÉE" : "· CONFIGURATION"}</summary><div className="grid grid-cols-[1.4fr_0.7fr_0.7fr_auto] items-end gap-2 pt-2">
-          <label className="min-w-0 space-y-1 text-[9px] text-slate-400">
-            <span>INTERFACE USB MULTICANALE</span>
-            <select
-              aria-label="Interface USB multicanale"
-              value={multiChannelDevice}
-              onChange={(event) => setMultiChannelDevice(event.target.value)}
-              disabled={!engineReady || !!multiChannelGroup}
-              className="h-8 w-full min-w-0 rounded border border-slate-600 bg-slate-950 px-2 text-[10px] text-white"
-            >
-              <option value="">Choisir une interface…</option>
-              {devices.map((device) => <option key={device.deviceId} value={device.deviceId}>{device.label}</option>)}
-            </select>
-          </label>
-          <label className="space-y-1 text-[9px] text-slate-400">
-            <span>PREMIÈRE TRANCHE</span>
-            <select
-              value={multiChannelStart}
-              onChange={(event) => {
-                const nextStart = Number(event.target.value);
-                setMultiChannelStart(nextStart);
-                setMultiChannelCount((current) => Math.min(current, CHANNEL_COUNT - nextStart + 1));
-              }}
-              disabled={!engineReady || !!multiChannelGroup}
-              className="h-8 w-full rounded border border-slate-600 bg-slate-950 px-2 text-[10px] text-white"
-            >
-              {Array.from({ length: CHANNEL_COUNT }, (_, index) => index + 1).map((value) => <option key={value} value={value}>CH {value}</option>)}
-            </select>
-          </label>
-          <label className="space-y-1 text-[9px] text-slate-400">
-            <span>NOMBRE DE CANAUX</span>
-            <select
-              value={multiChannelCount}
-              onChange={(event) => setMultiChannelCount(Number(event.target.value))}
-              disabled={!engineReady || !!multiChannelGroup}
-              className="h-8 w-full rounded border border-slate-600 bg-slate-950 px-2 text-[10px] text-white"
-            >
-              {Array.from({ length: CHANNEL_COUNT - multiChannelStart + 1 }, (_, index) => index + 1).map((value) => <option key={value} value={value}>{value} {value === 1 ? 'canal' : 'canaux'}</option>)}
-            </select>
-          </label>
-          {multiChannelGroup ? (
-            <button onClick={disconnectMultichannelDevice} className="h-8 rounded bg-red-800 px-2 text-[9px] font-bold text-white">DÉCONNECTER USB</button>
+          {!engineReady ? (
+            <button className="action primary" onClick={() => void refreshInputDevices()}><Power />ACTIVER LE MOTEUR</button>
           ) : (
-            <button
-              onClick={() => void connectMultichannelDevice()}
-              disabled={!engineReady || !multiChannelDevice || busyChannel !== null}
-              className="h-8 rounded bg-amber-700 px-2 text-[9px] font-bold text-white disabled:opacity-40"
-            >
-              {busyChannel === multiChannelStart ? 'CONNEXION…' : 'CONNECTER USB'}
+            <button className="action" onClick={() => void refreshInputDevices()} title="Actualiser les entrées" aria-label="ACTUALISER ENTRÉES">
+              <RefreshCw />
             </button>
           )}
-        </div></details>
-
-        <div
-          className="min-h-0 flex-1 overflow-auto overscroll-contain touch-pan-x touch-pan-y p-1.5"
-          onTouchStart={(event) => recordDiagnostic('info', 'audio-mixer-gesture', 'Début du geste tactile dans les tranches audio', {
-            touches: event.touches.length,
-            target: (event.target as HTMLElement)?.tagName?.toLowerCase(),
-            scrollLeft: event.currentTarget.scrollLeft,
-            scrollTop: event.currentTarget.scrollTop
-          })}
-          onTouchEnd={(event) => recordDiagnostic('debug', 'audio-mixer-gesture', 'Fin du geste tactile dans les tranches audio', {
-            remainingTouches: event.touches.length,
-            scrollLeft: event.currentTarget.scrollLeft,
-            scrollTop: event.currentTarget.scrollTop
-          })}
-          onTouchCancel={(event) => recordDiagnostic('warning', 'audio-mixer-gesture', 'Geste tactile annulé dans les tranches audio', {
-            remainingTouches: event.touches.length,
-            scrollLeft: event.currentTarget.scrollLeft,
-            scrollTop: event.currentTarget.scrollTop
-          })}
-          onScroll={(event) => {
-            const now = Date.now();
-            if (now - lastMixerScrollDiagnosticAtRef.current < 750) return;
-            lastMixerScrollDiagnosticAtRef.current = now;
-            recordDiagnostic('debug', 'audio-mixer-scroll', 'Défilement des tranches audio', {
-              scrollLeft: event.currentTarget.scrollLeft,
-              scrollTop: event.currentTarget.scrollTop,
-              clientWidth: event.currentTarget.clientWidth,
-              scrollWidth: event.currentTarget.scrollWidth
-            });
-          }}
-        >
-          <div className="flex min-h-[190px] min-w-max items-stretch gap-1 pb-1">
-          {Array.from({ length: CHANNEL_COUNT }, (_, index) => index + 1).map((channelId) => {
-            const channel = channels.find((item) => item.id === channelId);
-            const isMediaChannel = mediaChannelsRef.current.has(channelId);
-            const connected = streamsRef.current.has(channelId) || isMediaChannel;
-            const belongsToUsbGroup = multiChannelGroup?.channelIds.includes(channelId) ?? false;
-            return (
-              <article key={channelId} className="grid min-h-[190px] w-[120px] shrink-0 grid-cols-[minmax(0,1fr)_10px] items-stretch gap-1 rounded-lg border border-slate-700 bg-gradient-to-b from-slate-800 to-slate-900 p-1.5 shadow-lg">
-                <div className="flex min-w-0 flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-1">
-                  <strong className="text-xs text-white">{channel?.name || `CH ${channelId}`}</strong>
-                  <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-                </div>
-
-                <select
-                  aria-label={`Entrée audio du canal ${channelId}`}
-                  value={selectedDevices[channelId] || ''}
-                  onChange={(event) => setSelectedDevices((current) => ({ ...current, [channelId]: event.target.value }))}
-                  disabled={!engineReady || connected}
-                  className="h-8 w-full min-w-0 rounded-md border border-slate-600 bg-slate-950 px-1.5 text-[9px] text-white disabled:opacity-50"
-                >
-                  <option value="">Entrée audio…</option>
-                  {devices.map((device) => (
-                    <option key={device.deviceId} value={device.deviceId}>{device.label}</option>
-                  ))}
-                </select>
-
-                {connected ? (
-                  isMediaChannel ? (
-                    <div className="rounded bg-sky-900/70 px-1 py-2 text-center text-[9px] font-bold text-sky-200">MEDIA · PLAYER</div>
-                  ) : belongsToUsbGroup ? (
-                    <div className="rounded bg-amber-900/70 px-1 py-2 text-center text-[9px] font-bold text-amber-200">USB · CH {multiChannelGroup?.channelIds.indexOf(channelId)! + 1}</div>
-                  ) : (
-                    <button onClick={() => disconnectChannel(channelId)} className="min-h-7 w-full whitespace-normal rounded-md bg-red-800 px-1 py-1 text-center text-[9px] font-bold leading-tight text-white">DÉCONNECTER</button>
-                  )
+          {engineReady && (
+            <div className="monitor-tools" title="Casque recommandé. Avec un micro, activer l’écoute après connexion.">
+              <button className="action" onClick={() => void toggleLocalMonitor()} aria-pressed={monitorEnabled}
+                aria-label={`ÉCOUTE LOCALE · ${monitorEnabled ? 'ON' : 'OFF'}`}>
+                <Headphones /> Écoute {monitorEnabled ? 'ON' : 'OFF'}
+              </button>
+              <label>
+                <input aria-label="Niveau de monitoring local" type="range" min="0" max="0.5" step="0.01" value={monitorLevel}
+                  onChange={event => updateMonitorLevel(Number(event.target.value))} />
+                <span>{Math.round(monitorLevel * 100)}%</span>
+              </label>
+            </div>
+          )}
+          <AudioNetworkPanel engine={engineRef.current} enabled={engineReady} expanded={setup === 'pc'} onToggle={togglePc} />
+          <details className="mixer-setup" open={setup === 'usb'}>
+            <summary onClick={event => { event.preventDefault(); setSetup(setup === 'usb' ? null : 'usb'); }}
+              data-connected={!!multiChannelGroup} title="Entrée USB multicanale">
+              <Usb /> USB {multiChannelGroup && <span className="usb-state">· ON</span>}
+            </summary>
+            <div className="mixer-config">
+              <div className="tool-heading">
+                <h2>Entrée USB multicanale</h2>
+                <button className="inline-link" onClick={() => setSetup(null)}><ChevronLeft />Tranches</button>
+              </div>
+              <div className="config-fields">
+                <label className="min-w-0 space-y-1 text-[9px] text-slate-400">
+                  <span>INTERFACE USB MULTICANALE</span>
+                  <select
+                    aria-label="Interface USB multicanale"
+                    value={multiChannelDevice}
+                    onChange={(event) => setMultiChannelDevice(event.target.value)}
+                    disabled={!engineReady || !!multiChannelGroup}
+                    className="h-8 w-full min-w-0 rounded border border-slate-600 bg-slate-950 px-2 text-[10px] text-white"
+                  >
+                    <option value="">Choisir une interface…</option>
+                    {devices.map((device) => <option key={device.deviceId} value={device.deviceId}>{device.label}</option>)}
+                  </select>
+                </label>
+                <label className="space-y-1 text-[9px] text-slate-400">
+                  <span>PREMIÈRE TRANCHE</span>
+                  <select
+                    value={multiChannelStart}
+                    onChange={(event) => {
+                      const nextStart = Number(event.target.value);
+                      setMultiChannelStart(nextStart);
+                      setMultiChannelCount((current) => Math.min(current, CHANNEL_COUNT - nextStart + 1));
+                    }}
+                    disabled={!engineReady || !!multiChannelGroup}
+                    className="h-8 w-full rounded border border-slate-600 bg-slate-950 px-2 text-[10px] text-white"
+                  >
+                    {Array.from({ length: CHANNEL_COUNT }, (_, index) => index + 1).map((value) => <option key={value} value={value}>CH {value}</option>)}
+                  </select>
+                </label>
+                <label className="space-y-1 text-[9px] text-slate-400">
+                  <span>NOMBRE DE CANAUX</span>
+                  <select
+                    value={multiChannelCount}
+                    onChange={(event) => setMultiChannelCount(Number(event.target.value))}
+                    disabled={!engineReady || !!multiChannelGroup}
+                    className="h-8 w-full rounded border border-slate-600 bg-slate-950 px-2 text-[10px] text-white"
+                  >
+                    {Array.from({ length: CHANNEL_COUNT - multiChannelStart + 1 }, (_, index) => index + 1).map((value) => <option key={value} value={value}>{value} {value === 1 ? 'canal' : 'canaux'}</option>)}
+                  </select>
+                </label>
+                {multiChannelGroup ? (
+                  <button onClick={disconnectMultichannelDevice} className="h-8 rounded bg-red-800 px-2 text-[9px] font-bold text-white">DÉCONNECTER USB</button>
                 ) : (
                   <button
-                    onClick={() => void connectChannel(channelId)}
-                    disabled={!engineReady || busyChannel !== null}
-                    className="min-h-7 w-full whitespace-normal rounded-md bg-emerald-800 px-1 py-1 text-center text-[9px] font-bold leading-tight text-white disabled:opacity-40"
+                    onClick={() => void connectMultichannelDevice()}
+                    disabled={!engineReady || !multiChannelDevice || busyChannel !== null}
+                    className="h-8 rounded bg-amber-700 px-2 text-[9px] font-bold text-white disabled:opacity-40"
                   >
-                    {busyChannel === channelId ? 'CONNEXION…' : 'CONNECTER'}
+                    {busyChannel === multiChannelStart ? 'CONNEXION…' : 'CONNECTER USB'}
                   </button>
                 )}
-
-                <ChannelKnobs channelId={channelId} engine={engineReady ? engineRef.current : null} />
-
-                <button
-                  onClick={() => toggleMute(channelId, !(channel?.muted ?? false))}
-                  disabled={!engineReady}
-                  className={`rounded px-1.5 py-1 text-[8px] font-black disabled:opacity-40 ${channel?.muted ? 'bg-red-600 text-white' : 'bg-slate-700 text-slate-200'}`}
-                >
-                  {channel?.muted ? 'MUTED' : 'MUTE'}
-                </button>
-                </div>
-                <VerticalMeter reading={channel?.meter ?? silentMeter} />
-              </article>
-            );
-          })}
-
-            <aside className="flex min-h-[190px] w-[120px] shrink-0 flex-col items-center gap-1.5 rounded-xl border border-amber-400/70 bg-gradient-to-b from-amber-950/40 to-slate-950 p-2 shadow-[0_0_18px_rgba(245,158,11,0.10)]">
-              <div className="w-full text-center">
-                <strong className="block text-xs font-black tracking-wide text-amber-300">PGM MASTER</strong>
-                <span className="text-[10px] tabular-nums text-slate-400">L {formatDb(masterStereoMeters.left.rmsDb)} · R {formatDb(masterStereoMeters.right.rmsDb)}</span>
               </div>
-              <div className="flex min-h-0 flex-1 items-center justify-center gap-3">
-                <div className="flex h-full items-end gap-1.5">
-                  {([
-                    ['L', masterStereoMeters.left],
-                    ['R', masterStereoMeters.right]
-                  ] as const).map(([side, reading]) => (
-                    <div key={side} className="flex h-full items-center gap-1">
-                      <span className="text-[9px] font-bold text-slate-400">{side}</span>
-                      <div className="flex h-full max-h-64 w-4 flex-col justify-end overflow-hidden rounded border border-slate-700 bg-black p-0.5" role="meter" aria-label={`Niveau PGM ${side} : RMS ${formatDb(reading.rmsDb)}, peak ${formatDb(reading.peakDb)}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={meterWidth(reading.rmsDb)}>
-                        <div className="w-full rounded-sm bg-emerald-500 transition-[height] duration-100" style={{ height: `${meterWidth(reading.rmsDb)}%` }} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                <MasterFader disabled={!engineReady} initialGain={masterGainRef.current} onChange={updateMasterGain} />
-              </div>
-              <span className="text-[9px] text-slate-500">SORTIE PGM</span>
-            </aside>
+            </div>
+          </details>
+          <div className="bank-buttons" hidden={!!setup}>
+            <button className="action" title="Tranches précédentes" aria-label="Tranches précédentes" onClick={() => moveBank(-1)}><ChevronLeft /></button>
+            <button className="action" title="Tranches suivantes" aria-label="Tranches suivantes" onClick={() => moveBank(1)}><ChevronRight /></button>
           </div>
-        </div>
+          <button onClick={onClose} className="action close-mixer" aria-label="Fermer le mixeur"><X /></button>
+        </header>
 
-      </section>
-    </div>
+        <div className="mixer-deck" hidden={!!setup}>
+          <div ref={stripsRef} className="channel-bank overflow-auto overscroll-contain"
+            onTouchStart={(event) => recordDiagnostic('info', 'audio-mixer-gesture', 'Début du geste tactile dans les tranches audio', {
+              touches: event.touches.length,
+              target: (event.target as HTMLElement)?.tagName?.toLowerCase(),
+              scrollLeft: event.currentTarget.scrollLeft,
+              scrollTop: event.currentTarget.scrollTop
+            })}
+            onTouchEnd={(event) => recordDiagnostic('debug', 'audio-mixer-gesture', 'Fin du geste tactile dans les tranches audio', {
+              remainingTouches: event.touches.length,
+              scrollLeft: event.currentTarget.scrollLeft,
+              scrollTop: event.currentTarget.scrollTop
+            })}
+            onTouchCancel={(event) => recordDiagnostic('warning', 'audio-mixer-gesture', 'Geste tactile annulé dans les tranches audio', {
+              remainingTouches: event.touches.length,
+              scrollLeft: event.currentTarget.scrollLeft,
+              scrollTop: event.currentTarget.scrollTop
+            })}
+            onScroll={(event) => {
+              const now = Date.now();
+              if (now - lastMixerScrollDiagnosticAtRef.current < 750) return;
+              lastMixerScrollDiagnosticAtRef.current = now;
+              recordDiagnostic('debug', 'audio-mixer-scroll', 'Défilement des tranches audio', {
+                scrollLeft: event.currentTarget.scrollLeft,
+                scrollTop: event.currentTarget.scrollTop,
+                clientWidth: event.currentTarget.clientWidth,
+                scrollWidth: event.currentTarget.scrollWidth
+              });
+            }}
+          >
+            {Array.from({ length: CHANNEL_COUNT }, (_, index) => index + 1).map(channelId => {
+              const channel = channels.find(item => item.id === channelId);
+              const isMediaChannel = mediaRouteRef.current?.channel === channelId;
+              const connected = streamsRef.current.has(channelId) || isMediaChannel;
+              const belongsToUsbGroup = multiChannelGroup?.channelIds.includes(channelId) ?? false;
+              return (
+                <article key={channelId} className="channel-strip" aria-label={`CH ${channelId}`}>
+                  <div className="strip-title">
+                    <strong>CH {channelId}</strong><span className="connection-state" data-ready={connected} />
+                  </div>
+                  <select aria-label={`Entrée audio du canal ${channelId}`} value={selectedDevices[channelId] || ''}
+                    onChange={event => setSelectedDevices(current => ({ ...current, [channelId]: event.target.value }))}
+                    disabled={!engineReady || connected}>
+                    <option value="">Entrée…</option>
+                    {channel?.name === 'CAM 1 · Micro' ? (
+                      <option value={selectedDevices[channelId]}>{channel.name}</option>
+                    ) : <>
+                      {!devices.some(device => device.deviceId === 'default') && <option value="default">Micro par défaut</option>}
+                      {devices.map(device => <option key={device.deviceId} value={device.deviceId}>{device.label}</option>)}
+                    </>}
+                  </select>
+                  {connected ? (
+                    isMediaChannel ? (
+                      <div className="input-source text-sky-300">MEDIA · PLAYER</div>
+                    ) : belongsToUsbGroup ? (
+                      <div className="input-source text-amber-300">USB · CH {multiChannelGroup!.channelIds.indexOf(channelId) + 1}</div>
+                    ) : (
+                      <button className="disconnect-input" onClick={() => disconnectChannel(channelId)}>DÉCONNECTER</button>
+                    )
+                  ) : (
+                    <button className="connect-input" onClick={() => void connectChannel(channelId)} disabled={!engineReady || busyChannel !== null}>
+                      {busyChannel === channelId ? 'CONNEXION…' : 'CONNECTER'}
+                    </button>
+                  )}
+                  <ChannelKnobs channelId={channelId} engine={engineReady ? engineRef.current : null} />
+                  <button className="channel-mute" aria-pressed={channel?.muted ?? false}
+                    onClick={() => toggleMute(channelId, !(channel?.muted ?? false))} disabled={!engineReady}>
+                    {channel?.muted ? 'MUTED' : 'MUTE'}
+                  </button>
+                  <VerticalMeter label={`Niveau audio CH ${channelId}`} reading={channel?.meter ?? silentMeter} />
+                </article>
+              );
+            })}
+          </div>
+          <aside className="pgm-master" aria-label="Master PGM stéréo">
+            <strong>PGM MASTER</strong>
+            <div className="stereo-meters">
+              {([['L', masterStereoMeters.left], ['R', masterStereoMeters.right]] as const).map(([side, reading]) => (
+                <div key={side} className="stereo-side">
+                  <span>{side}</span>
+                  <VerticalMeter label={`Niveau PGM ${side}`} reading={reading} />
+                </div>
+              ))}
+              <MasterFader disabled={!engineReady} initialGain={masterGainRef.current} onChange={updateMasterGain} />
+            </div>
+            <div className="master-values">
+              <span>L {formatDb(masterStereoMeters.left.rmsDb)}</span>
+              <span>R {formatDb(masterStereoMeters.right.rmsDb)}</span>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
   );
-}
+});

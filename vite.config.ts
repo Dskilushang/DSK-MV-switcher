@@ -5,7 +5,8 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   plugins: [react()],
   define: {
-    __DSK_BUILD_RUN__: JSON.stringify(process.env.GITHUB_RUN_ID || null)
+    __DSK_BUILD_RUN__: JSON.stringify(process.env.GITHUB_RUN_ID || null),
+    __DSK_BUILD_COMMIT__: JSON.stringify(process.env.GITHUB_SHA || null)
   },
   server: {
     port: 3000,
