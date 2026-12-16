@@ -7,6 +7,7 @@ set -euo pipefail
 [[ ${ANDROID_SERIAL:-} == emulator-5554 ]]
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
 export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+export ANDROID_SERIAL=emulator-5554
 out="$RUNNER_TEMP/cam1"
 mkdir -p "$out" "$ANDROID_AVD_HOME"
 app=com.dskmv.app
